@@ -1,6 +1,8 @@
 """Compare shared requirements recorded by uploaded Conan 2.11.0 binaries."""
 import argparse
 from collections import defaultdict
+from datetime import datetime, timezone
+from tempfile import TemporaryDirectory
 import queue
 import threading
 import tkinter as tk
@@ -44,10 +46,54 @@ def compare(records):
     return results
 
 
+def check_graph(selected, remote, profile_args, stop):
+    recipes = {}
+    for exact in selected:
+        ref, rev, pid, prev = split_ref(exact)
+        name = ref.partition("/")[0]
+        if name in recipes:
+            return f"Rejected for one host graph — two different binaries of {name} were selected."
+        recipes[name] = f"{ref}#{rev}"
+    args = ["graph", "info", "-r", remote, "--build=never", "--lockfile=", *profile_args]
+    args.extend("--requires=" + recipe for recipe in recipes.values())
+    try:
+        with TemporaryDirectory(prefix="conan-resolver-") as folder:
+            graph = command([*args, "-cc", f"core.cache:storage_path={folder}"], stop)["graph"]
+    except ValueError as exc:
+        message = str(exc).rsplit("ERROR:", 1)[-1].strip()
+        if "version conflict" in message.lower() or "conflict between" in message.lower():
+            return f"Conan rejected the graph — {message}"
+        return f"Conan check inconclusive — {message}"
+    if graph.get("error"):
+        return f"Conan rejected the graph — {graph['error']}"
+    resolved = {}
+    for node in graph["nodes"].values():
+        state = node.get("binary")
+        if state in ("Missing", "Invalid", "Build"):
+            return f"Unavailable for these profiles — {node['ref']}:{node.get('package_id')} ({state})."
+        if node.get("context") == "host" and state in ("Download", "Cache", "Update"):
+            ref = node["ref"].partition("%")[0]
+            resolved[ref] = f"{ref}:{node['package_id']}#{node['prev']}"
+    differences = []
+    for exact in selected:
+        actual = resolved.get(exact.partition(":")[0])
+        if actual != exact:
+            differences.append(f"Picked: {exact}\nConan selected: {actual or 'no matching host binary'}")
+    if differences:
+        return "Conan resolved the graph with a different selection.\n" + "\n".join(differences)
+    return "Approved by Conan — the graph selects every exact binary for these profiles."
+
+
 class Resolver:
     def __init__(self, root, host=None, build=None):
         self.root = root
         self.stop = threading.Event()
+        self.graph_stop = threading.Event()
+        self.profile_args = []
+        if host:
+            self.profile_args.extend(["-pr:h", host])
+        if build:
+            self.profile_args.extend(["-pr:b", build])
         self.events = queue.Queue()
         self.records = {}
         self.catalog = []
@@ -90,12 +136,7 @@ class Resolver:
         def discover(stop):
             if command(["--version"], stop, False) != "Conan version 2.11.0":
                 raise ValueError("Conan 2.11.0 is required.")
-            args = ["profile", "show"]
-            if host:
-                args.extend(["-pr:h", host])
-            if build:
-                args.extend(["-pr:b", build])
-            profiles = command(args, stop)
+            profiles = command(["profile", "show", *self.profile_args], stop)
             remotes = command(["remote", "list"], stop)
             return profiles, [r["name"] for r in remotes if r["enabled"]]
 
@@ -131,12 +172,13 @@ class Resolver:
     def poll(self):
         while not self.events.empty():
             token, callback, value = self.events.get_nowait()
-            if token is self.stop:
+            if token is self.stop or token is self.graph_stop:
                 callback(value)
         self.root.after(60, self.poll)
 
     def close(self):
         self.stop.set()
+        self.graph_stop.set()
         self.root.destroy()
 
     def connected(self, result):
@@ -204,9 +246,12 @@ class Resolver:
                         if common and all(settings[k] == expected[k] for k in common):
                             labels.append(context)
                     hint = f" · {', '.join(labels)} settings" if labels else ""
-                    for prev in pkg.get("revisions", {}):
+                    for prev, binary in pkg.get("revisions", {}).items():
+                        stamp = binary.get("timestamp")
+                        when = (datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                                if stamp is not None else "date unavailable")
                         exact = f"{ref}#{rev}:{pid}#{prev}"
-                        self.tree.insert(ref, "end", iid=exact, text=f"{pid}{hint} · RREV {rev} · PREV {prev}")
+                        self.tree.insert(ref, "end", iid=exact, text=f"{pid} ({when}){hint} · RREV {rev} · PREV {prev}")
                         self.binaries[exact] = info
                         count += 1
             self.status.set(f"{ref} · {count} uploaded binaries. Select one to add it.")
@@ -220,7 +265,8 @@ class Resolver:
             return
         if key not in self.records:
             self.records[key] = self.binaries[key]
-            self.selected.insert("", "end", iid=key, text=key)
+            ref = split_ref(key)[0]
+            self.selected.insert("", "end", iid=key, text=f"{ref} · {self.tree.item(key, 'text')}")
             self.write("")
 
     def remove(self):
@@ -230,6 +276,8 @@ class Resolver:
         self.write("")
 
     def write(self, text):
+        self.graph_stop.set()
+        self.graph_stop = threading.Event()
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         self.output.insert("1.0", text)
@@ -251,7 +299,19 @@ class Resolver:
             if not any((info or {}).get(section) for section, _ in REQUIREMENT_KINDS):
                 lines.append(f"No recorded requirements available for {key}.")
         lines.append("Evidence is package-ID metadata. Omitted dependencies and historical build details can be unknown.")
-        self.write("\n".join(lines))
+        evidence = "\n".join(lines)
+        self.write("Checking Conan graph…\n\n" + evidence)
+        token = self.graph_stop
+        picks = tuple(self.records)
+        remote = self.remote.get()
+
+        def check():
+            try:
+                verdict = check_graph(picks, remote, self.profile_args, token)
+            except Exception as exc:
+                verdict = f"Conan check inconclusive — {exc}"
+            self.events.put((token, self.write, verdict + "\n\nRecorded requirements\n" + evidence))
+        threading.Thread(target=check, daemon=True).start()
 
 
 if __name__ == "__main__":
