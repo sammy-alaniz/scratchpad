@@ -13,6 +13,7 @@ import ast
 import tempfile
 import tokenize
 import webbrowser
+import calendar
 import datetime as dt
 from fnmatch import fnmatchcase
 import hashlib
@@ -179,8 +180,108 @@ def artifacts(ref, data):
 def day(value, end=False):
     if not value.strip():
         return None
-    date = dt.date.fromisoformat(value.strip())
-    return dt.datetime.combine(date, dt.time(), dt.timezone.utc).timestamp() + (86400 if end else 0)
+    value = value.strip()
+    if " " in value:
+        instant = dt.datetime.strptime(value, "%Y-%m-%d %H:%M")
+        interval = 60
+    else:
+        instant = dt.datetime.combine(dt.date.fromisoformat(value), dt.time())
+        interval = 86400
+    return instant.replace(tzinfo=dt.timezone.utc).timestamp() + (interval if end else 0)
+
+
+def pick_datetime(entry, variable, title):
+    popup = tk.Toplevel(entry)
+    popup.title(title)
+    popup.transient(entry.winfo_toplevel())
+    popup.resizable(False, False)
+    value = variable.get().strip()
+    try:
+        stamp = day(value)
+        initial = dt.datetime.fromtimestamp(stamp, dt.timezone.utc) if stamp is not None else None
+    except ValueError:
+        initial = None
+    initial = initial or dt.datetime.now(dt.timezone.utc)
+    selected = initial.date()
+    month_title = tk.StringVar(popup)
+    body = ttk.Frame(popup, padding=8)
+    body.pack()
+    header = ttk.Frame(body)
+    header.pack(fill="x")
+    grid = ttk.Frame(body)
+    grid.pack(pady=4)
+
+    def draw():
+        month_title.set(selected.strftime("%B %Y"))
+        for widget in grid.winfo_children():
+            widget.destroy()
+        for column, name in enumerate(calendar.day_abbr):
+            ttk.Label(grid, text=name).grid(row=0, column=column)
+        for row, week in enumerate(calendar.Calendar().monthdayscalendar(selected.year, selected.month), 1):
+            for col, number in enumerate(week):
+                if number:
+                    button = ttk.Button(grid, text=str(number), width=3,
+                                        command=lambda n=number: select(n))
+                    button.grid(row=row, column=col)
+                    if number == selected.day:
+                        button.state(["pressed"])
+
+    def select(number):
+        nonlocal selected
+        selected = selected.replace(day=number)
+        draw()
+
+    def move(delta):
+        nonlocal selected
+        year, month = divmod(selected.year * 12 + selected.month - 1 + delta, 12)
+        if 1 <= year <= 9999:
+            month += 1
+            selected = dt.date(year, month, min(selected.day, calendar.monthrange(year, month)[1]))
+            draw()
+
+    ttk.Button(header, text="‹", width=3, command=lambda: move(-1)).pack(side="left")
+    ttk.Button(header, text="›", width=3, command=lambda: move(1)).pack(side="right")
+    ttk.Label(header, textvariable=month_title, anchor="center").pack(fill="x")
+    draw()
+    clock = ttk.Frame(body)
+    clock.pack(fill="x")
+    timed = tk.BooleanVar(popup, value=" " in value)
+    hour = tk.StringVar(popup, value=initial.strftime("%H"))
+    minute = tk.StringVar(popup, value=initial.strftime("%M"))
+    inputs = []
+    def toggle_time():
+        for field in inputs:
+            field.configure(state="readonly" if timed.get() else "disabled")
+
+    ttk.Checkbutton(clock, text="Use UTC time", variable=timed, command=toggle_time).pack(side="left")
+    for var, limit in ((hour, 24), (minute, 60)):
+        if inputs:
+            ttk.Label(clock, text=":").pack(side="left")
+        field = ttk.Spinbox(clock, textvariable=var, values=[f"{i:02}" for i in range(limit)],
+                            width=3, wrap=True)
+        field.pack(side="left")
+        inputs.append(field)
+    toggle_time()
+
+    def apply():
+        result = selected.isoformat()
+        if timed.get():
+            result += f" {hour.get()}:{minute.get()}"
+        variable.set(result)
+        popup.destroy()
+
+    actions = ttk.Frame(body)
+    actions.pack(fill="x", pady=(6, 0))
+    ttk.Button(actions, text="Cancel", command=popup.destroy).pack(side="left")
+    ttk.Button(actions, text="Apply", command=apply).pack(side="right")
+    popup.bind("<Escape>", lambda _: popup.destroy())
+    popup.update_idletasks()
+    x = min(entry.winfo_rootx(), popup.winfo_screenwidth() - popup.winfo_reqwidth())
+    y = min(entry.winfo_rooty() + entry.winfo_height(), popup.winfo_screenheight() - popup.winfo_reqheight())
+    popup.geometry(f"+{max(0, x)}+{max(0, y)}")
+    popup.grab_set()
+    popup.focus_set()
+
 
 
 REQUIREMENT_KINDS = (("requires", "Package"), ("build_requires", "Build"), ("python_requires", "Python"))
@@ -509,6 +610,9 @@ class Browser:
             field = ttk.Entry(bar, textvariable=var, width=16)
             field.pack(side="left", padx=4)
             field.bind("<Return>", lambda _: self.search())
+            if var in self.filters[2:]:
+                ttk.Button(bar, text="Calendar", command=lambda e=field, v=var, t=label:
+                           pick_datetime(e, v, t)).pack(side="left", padx=(0, 4))
         ttk.Button(bar, text="Search", command=self.search).pack(side="left")
 
         panes = ttk.Panedwindow(root, orient="horizontal")
@@ -1052,7 +1156,7 @@ class Browser:
         try:
             rows = self.index.search(*(v.get() for v in self.filters))
         except ValueError as exc:
-            self.status.set(f"Use YYYY-MM-DD. {exc}")
+            self.status.set(f"Use YYYY-MM-DD or YYYY-MM-DD HH:MM (UTC). {exc}")
             return
         self.results.delete(*self.results.get_children())
         self.filtered = {}
