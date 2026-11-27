@@ -520,6 +520,8 @@ class Browser:
         self.results.bind("<<TreeviewSelect>>", self.select)
         self.results.bind("<<TreeviewOpen>>", self.open_result)
         ttk.Label(right, textvariable=self.details, wraplength=530).pack(anchor="w")
+        self.version_stats = tk.StringVar()
+        ttk.Label(right, textvariable=self.version_stats, wraplength=530).pack(anchor="w")
         self.links_frame = ttk.Frame(right)
         self.links_frame.pack(fill="x")
         self.revisions = self.choice(right, "Recipe revision", self.rev, self.choose_recipe)
@@ -1141,6 +1143,7 @@ class Browser:
         self.run("links", task, lambda msg: self.display_links(f"Repository lookup failed. {msg}"))
 
     def reset_detail(self):
+        self.version_stats.set("")
         self.cancel("links")
         self.display_links("")
         self.cancel("detail")
@@ -1175,6 +1178,16 @@ class Browser:
         def display(record):
             self.record = record
             revisions = record.get("revisions", {})
+            package_ids = set()
+            binary_revisions = 0
+            for recipe in revisions.values():
+                for pid, package in recipe.get("packages", {}).items():
+                    package_ids.add(pid)
+                    binary_revisions += len(package.get("revisions", {}))
+            self.version_stats.set(
+                f"This version · Binary revisions: {binary_revisions} · "
+                f"Recipe revisions: {len(revisions)} · Unique package IDs: {len(package_ids)}"
+            )
             ordered = sorted(revisions, key=lambda r: revisions[r].get("timestamp") or 0, reverse=True)
             self.revisions["values"] = ordered
             if not ordered or (rev and rev not in revisions):
