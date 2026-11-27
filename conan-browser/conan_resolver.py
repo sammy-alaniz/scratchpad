@@ -97,7 +97,7 @@ def format_evidence(records, upload_dates=None, differences_only=False):
     return "\n".join(lines)
 
 
-def check_graph(selected, remote, profile_args, stop):
+def check_graph(selected, remote, profile_args, stop, choices=None):
     recipes = {}
     for exact in selected:
         ref, rev, pid, prev = split_ref(exact)
@@ -106,7 +106,7 @@ def check_graph(selected, remote, profile_args, stop):
             picks = [key for key in selected if key.partition("/")[0] == name]
             return "Fail", (f"Why it failed — {name} was selected more than once. "
                             "One host graph requires one selection for this project.\n" + "\n".join(picks))
-        recipes[name] = f"{ref}#{rev}"
+        recipes[name] = f"{ref}#{rev}" if rev else ref
     args = ["graph", "info", "-r", remote, "--build=never", "--lockfile=", *profile_args]
     args.extend("--requires=" + recipe for recipe in recipes.values())
     try:
@@ -145,6 +145,10 @@ def check_graph(selected, remote, profile_args, stop):
     for exact in selected:
         ref = split_ref(exact)[0]
         actual = resolved.get(ref.partition("/")[0])
+        if actual and exact == split_ref(actual)[0]:
+            if choices is not None:
+                choices[exact] = actual
+            continue
         if actual == exact:
             continue
         if actual is None:
@@ -158,6 +162,8 @@ def check_graph(selected, remote, profile_args, stop):
         problems.append("\n".join(lines))
     if problems:
         return "Fail", "Why it failed — exact selections differ\n" + "\n\n".join(problems)
+    if any("#" not in pick for pick in selected):
+        return "Pass", "Approved by Conan — uploaded binaries satisfy the selected versions and exact picks for these profiles."
     return "Pass", "Approved by Conan — the graph selects every exact binary for these profiles."
 
 
@@ -198,6 +204,7 @@ class Resolver:
         self.tree = self.listing(left, "Project / version / uploaded binary")
         self.tree.bind("<<TreeviewOpen>>", self.expand)
         self.version_menu = tk.Menu(root, tearoff=False)
+        self.version_menu.add_command(label="Add version (Conan chooses binary)")
         self.version_menu.add_command(label="Add latest package ID")
         self.tree.bind("<Button-3>", self.version_actions)
         if root.tk.call("tk", "windowingsystem") == "aqua":
@@ -205,12 +212,15 @@ class Resolver:
             self.tree.bind("<Control-Button-1>", self.version_actions)
         actions = ttk.Frame(left)
         actions.pack(fill="x")
-        ttk.Button(actions, text="Add selected binary", command=self.add).pack(side="left")
+        ttk.Button(actions, text="Add version or binary", command=self.add).pack(side="left")
         ttk.Button(actions, text="Collapse all", command=self.collapse_all).pack(side="right")
-        self.selected = self.listing(right, "Selected binaries")
+        self.selected = self.listing(right, "Selected versions and binaries")
+        self.selected.configure(selectmode="extended")
+        self.selected.bind("<Delete>", lambda _: self.remove())
+        self.selected.bind("<BackSpace>", lambda _: self.remove())
         buttons = ttk.Frame(right)
         buttons.pack(fill="x")
-        ttk.Button(buttons, text="Remove", command=self.remove).pack(side="left")
+        ttk.Button(buttons, text="Remove selected", command=self.remove).pack(side="left")
         ttk.Button(buttons, text="Compare shared dependencies", command=self.report).pack(side="left")
         self.light = ttk.Label(buttons, text="●  Ready", foreground="#666666")
         self.light.pack(side="left", padx=6)
@@ -328,7 +338,8 @@ class Resolver:
             return
         self.tree.selection_set(ref)
         self.tree.focus(ref)
-        self.version_menu.entryconfigure(0, command=lambda: self.read_version(ref, add_latest=True))
+        self.version_menu.entryconfigure(0, command=lambda: self.add(ref))
+        self.version_menu.entryconfigure(1, command=lambda: self.read_version(ref, add_latest=True))
         try:
             self.version_menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -391,22 +402,38 @@ class Resolver:
 
     def add(self, key=None):
         key = key or self.tree.focus()
-        if key not in self.binaries:
-            self.status.set("Expand a version and select a binary with a package ID.")
+        if key in self.catalog:
+            data = (None, None)
+            label = f"{key} · Conan chooses the binary"
+        elif key in self.binaries:
+            data = self.binaries[key]
+            ref = split_ref(key)[0]
+            label = f"{ref} · {self.tree.item(key, 'text')}"
+        else:
+            self.status.set("Select a version or an uploaded binary.")
             return
         if key not in self.records:
-            self.records[key] = self.binaries[key]
             ref = split_ref(key)[0]
-            self.selected.insert("", "end", iid=key, text=f"{ref} · {self.tree.item(key, 'text')}")
+            for other in list(self.records):
+                if split_ref(other)[0] == ref and (other == ref or key == ref):
+                    del self.records[other]
+                    self.selected.delete(other)
+            self.records[key] = data
+            self.selected.insert("", "end", iid=key, text=label)
             self.write("")
+        self.selected.selection_set(key)
+        self.selected.see(key)
 
     def remove(self):
+        if not self.selected.selection():
+            return
         for key in self.selected.selection():
             self.records.pop(key)
             self.selected.delete(key)
         self.write("")
 
-    def write(self, text, state="Ready"):
+    def write(self, text, state="Ready", evidence=None):
+        self.evidence = self.records if evidence is None else evidence
         color = {"Pass": "#16723c", "Fail": "#b12222"}.get(state, "#666666")
         self.light.configure(text=f"●  {state}", foreground=color)
         self.graph_stop.set()
@@ -418,9 +445,15 @@ class Resolver:
     def render_report(self):
         text = self.report_heading
         if self.show_evidence:
-            info = {key: record for key, (record, _) in self.records.items()}
-            dates = {key: when for key, (_, when) in self.records.items()}
-            text += "\n\n" + format_evidence(info, dates, self.differences_only.get())
+            info = {key: record for key, (record, _) in self.evidence.items()}
+            dates = {key: when for key, (_, when) in self.evidence.items()}
+            pending = [key for key in info if "#" not in key]
+            if pending:
+                text += "\n\nVersions awaiting a binary choice: " + ", ".join(pending)
+                for key in pending:
+                    del info[key]
+            if info:
+                text += "\n\n" + format_evidence(info, dates, self.differences_only.get())
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         self.output.insert("1.0", text)
@@ -429,19 +462,35 @@ class Resolver:
 
     def report(self):
         if len(self.records) < 2:
-            self.write("Select at least two uploaded binaries.")
+            self.write("Select at least two versions or binaries.")
             return
         self.write("Checking Conan graph…", "Checking")
         token = self.graph_stop
-        picks = tuple(self.records)
+        snapshot = self.records.copy()
+        picks = tuple(snapshot)
         remote = self.remote.get()
 
         def check():
             try:
-                state, verdict = check_graph(picks, remote, self.profile_args, token)
+                choices = {}
+                state, verdict = check_graph(picks, remote, self.profile_args, token, choices)
+                if choices:
+                    verdict += "\n\nConan chose:\n" + "\n".join(choices.values())
+                for version, exact in choices.items():
+                    ref, rev, pid, prev = split_ref(exact)
+                    try:
+                        record = inventory(remote, exact, token)
+                    except (KeyError, ValueError, OSError) as exc:
+                        record = {}
+                        verdict += f"\nRequirement metadata unavailable for {ref}: {exc}"
+                    pkg = record.get(ref, {}).get("revisions", {}).get(rev, {}).get("packages", {}).get(pid, {})
+                    stamp = pkg.get("revisions", {}).get(prev, {}).get("timestamp")
+                    when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if stamp is not None else None
+                    del snapshot[version]
+                    snapshot[exact] = (pkg.get("info"), when)
             except Exception as exc:
                 state, verdict = "Inconclusive", f"Conan check inconclusive — {exc}"
-            self.events.put((token, lambda text: self.write(text, state), verdict))
+            self.events.put((token, lambda text: self.write(text, state, snapshot), verdict))
         threading.Thread(target=check, daemon=True).start()
 
 
