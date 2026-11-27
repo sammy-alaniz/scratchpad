@@ -616,6 +616,17 @@ class Browser:
         tree.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
         horizontal.grid(row=1, column=0, sticky="ew")
+        def collapse_all():
+            pending = list(tree.get_children())
+            while pending:
+                item = pending.pop()
+                children = tree.get_children(item)
+                if children:
+                    tree.item(item, open=False)
+                    pending.extend(children)
+
+        ttk.Button(frame, text="Collapse all", command=collapse_all).grid(
+            row=2, column=0, sticky="e", pady=2)
         return tree
 
     def choice(self, parent, label, var, callback):
