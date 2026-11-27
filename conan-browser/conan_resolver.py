@@ -103,7 +103,9 @@ def check_graph(selected, remote, profile_args, stop):
         ref, rev, pid, prev = split_ref(exact)
         name = ref.partition("/")[0]
         if name in recipes:
-            return "Fail", f"Rejected for one host graph — two different binaries of {name} were selected."
+            picks = [key for key in selected if key.partition("/")[0] == name]
+            return "Fail", (f"Why it failed — {name} was selected more than once. "
+                            "One host graph requires one selection for this project.\n" + "\n".join(picks))
         recipes[name] = f"{ref}#{rev}"
     args = ["graph", "info", "-r", remote, "--build=never", "--lockfile=", *profile_args]
     args.extend("--requires=" + recipe for recipe in recipes.values())
@@ -113,25 +115,49 @@ def check_graph(selected, remote, profile_args, stop):
     except ValueError as exc:
         message = str(exc).rsplit("ERROR:", 1)[-1].strip()
         if "version conflict" in message.lower() or "conflict between" in message.lower():
-            return "Fail", f"Conan rejected the graph — {message}"
+            return "Fail", f"Why it failed — conflicting requirements.\n{message}"
         return "Inconclusive", f"Conan check inconclusive — {message}"
     if graph.get("error"):
-        return "Fail", f"Conan rejected the graph — {graph['error']}"
+        return "Fail", f"Why it failed — Conan rejected the dependency graph.\n{graph['error']}"
     resolved = {}
-    for node in graph["nodes"].values():
+    problems = []
+    nodes = graph["nodes"]
+    for node_id, node in nodes.items():
         state = node.get("binary")
         if state in ("Missing", "Invalid", "Build"):
-            return "Fail", f"Unavailable for these profiles — {node['ref']}:{node.get('package_id')} ({state})."
+            reason = {"Missing": "the required binary is missing",
+                      "Invalid": "the configuration is invalid",
+                      "Build": "the binary requires building"}[state]
+            message = (f"{node['ref']} — {reason} for the {node.get('context')} profile.\n"
+                       f"  Required package ID: {node.get('package_id')}")
+            parents = [parent["ref"] for parent in nodes.values()
+                       if parent.get("name") and parent.get("dependencies", {}).get(node_id, {}).get("direct")]
+            if parents:
+                message += "\n  Required by: " + ", ".join(parents)
+            if node.get("info_invalid"):
+                message += f"\n  Conan: {node['info_invalid']}"
+            problems.append(message)
         if node.get("context") == "host" and state in ("Download", "Cache", "Update"):
             ref = node["ref"].partition("%")[0]
-            resolved[ref] = f"{ref}:{node['package_id']}#{node['prev']}"
-    differences = []
+            resolved[ref.partition("/")[0]] = f"{ref}:{node['package_id']}#{node['prev']}"
+    if problems:
+        return "Fail", "Why it failed — unavailable binaries\n" + "\n\n".join(problems)
     for exact in selected:
-        actual = resolved.get(exact.partition(":")[0])
-        if actual != exact:
-            differences.append(f"Picked: {exact}\nConan selected: {actual or 'no matching host binary'}")
-    if differences:
-        return "Fail", "Conan resolved the graph with a different selection.\n" + "\n".join(differences)
+        ref = split_ref(exact)[0]
+        actual = resolved.get(ref.partition("/")[0])
+        if actual == exact:
+            continue
+        if actual is None:
+            problems.append(f"{ref} — Conan selected no host binary for this project.\n  You picked: {exact}")
+            continue
+        lines = [f"{ref} — Conan selected a different binary."]
+        for field, picked, chosen in zip(("Recipe reference", "Recipe revision", "Package ID", "Binary revision"),
+                                         split_ref(exact), split_ref(actual)):
+            if picked != chosen:
+                lines.extend([f"  {field} you picked: {picked}", f"  {field} Conan selected: {chosen}"])
+        problems.append("\n".join(lines))
+    if problems:
+        return "Fail", "Why it failed — exact selections differ\n" + "\n\n".join(problems)
     return "Pass", "Approved by Conan — the graph selects every exact binary for these profiles."
 
 
@@ -398,6 +424,7 @@ class Resolver:
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         self.output.insert("1.0", text)
+        self.output.see("1.0")
         self.output.configure(state="disabled")
 
     def report(self):
