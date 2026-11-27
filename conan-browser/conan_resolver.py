@@ -46,11 +46,14 @@ def compare(records):
     return results
 
 
-def format_evidence(records):
+def format_evidence(records, upload_dates=None):
     names = {key: split_ref(key)[0] for key in records}
     counts = Counter(names.values())
     labels = {key: key if counts[name] > 1 else name for key, name in names.items()}
-    lines = ["Resolving packages", *records]
+    lines = ["Resolving packages"]
+    for key in records:
+        when = upload_dates.get(key) if upload_dates else None
+        lines.append(f"{key} ({when or 'date unavailable'})")
     results = compare(records)
     descriptions = {
         "Same recorded version": "MATCH",
@@ -295,7 +298,7 @@ class Resolver:
                                 if stamp is not None else "date unavailable")
                         exact = f"{ref}#{rev}:{pid}#{prev}"
                         self.tree.insert(ref, "end", iid=exact, text=f"{pid} ({when}){hint} · RREV {rev} · PREV {prev}")
-                        self.binaries[exact] = info
+                        self.binaries[exact] = (info, when)
                         count += 1
             self.status.set(f"{ref} · {count} uploaded binaries. Select one to add it.")
         self.run(lambda stop: inventory(remote, ref + "#*:*#*", stop).get(ref, {}),
@@ -332,7 +335,9 @@ class Resolver:
         if len(self.records) < 2:
             self.write("Select at least two uploaded binaries.")
             return
-        evidence = format_evidence(self.records)
+        info = {key: record for key, (record, _) in self.records.items()}
+        dates = {key: when for key, (_, when) in self.records.items()}
+        evidence = format_evidence(info, dates)
         self.write("Checking Conan graph…\n\n" + evidence, "Checking")
         token = self.graph_stop
         picks = tuple(self.records)
