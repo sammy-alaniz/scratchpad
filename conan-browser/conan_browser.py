@@ -1328,7 +1328,7 @@ class Browser:
             revisions = packages[package_id].get("revisions", {})
             latest = max((r["timestamp"] for r in revisions.values() if r.get("timestamp") is not None),
                          default=None)
-            date = (dt.datetime.fromtimestamp(latest, dt.timezone.utc).strftime("%Y-%m-%d UTC")
+            date = (dt.datetime.fromtimestamp(latest, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
                     if latest is not None else "date unavailable")
             labels[package_id] = f"{package_id} ({date})"
         self.packages["values"] = list(labels.values())
