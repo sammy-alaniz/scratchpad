@@ -52,7 +52,7 @@ def check_graph(selected, remote, profile_args, stop):
         ref, rev, pid, prev = split_ref(exact)
         name = ref.partition("/")[0]
         if name in recipes:
-            return f"Rejected for one host graph — two different binaries of {name} were selected."
+            return "Fail", f"Rejected for one host graph — two different binaries of {name} were selected."
         recipes[name] = f"{ref}#{rev}"
     args = ["graph", "info", "-r", remote, "--build=never", "--lockfile=", *profile_args]
     args.extend("--requires=" + recipe for recipe in recipes.values())
@@ -62,15 +62,15 @@ def check_graph(selected, remote, profile_args, stop):
     except ValueError as exc:
         message = str(exc).rsplit("ERROR:", 1)[-1].strip()
         if "version conflict" in message.lower() or "conflict between" in message.lower():
-            return f"Conan rejected the graph — {message}"
-        return f"Conan check inconclusive — {message}"
+            return "Fail", f"Conan rejected the graph — {message}"
+        return "Inconclusive", f"Conan check inconclusive — {message}"
     if graph.get("error"):
-        return f"Conan rejected the graph — {graph['error']}"
+        return "Fail", f"Conan rejected the graph — {graph['error']}"
     resolved = {}
     for node in graph["nodes"].values():
         state = node.get("binary")
         if state in ("Missing", "Invalid", "Build"):
-            return f"Unavailable for these profiles — {node['ref']}:{node.get('package_id')} ({state})."
+            return "Fail", f"Unavailable for these profiles — {node['ref']}:{node.get('package_id')} ({state})."
         if node.get("context") == "host" and state in ("Download", "Cache", "Update"):
             ref = node["ref"].partition("%")[0]
             resolved[ref] = f"{ref}:{node['package_id']}#{node['prev']}"
@@ -80,8 +80,8 @@ def check_graph(selected, remote, profile_args, stop):
         if actual != exact:
             differences.append(f"Picked: {exact}\nConan selected: {actual or 'no matching host binary'}")
     if differences:
-        return "Conan resolved the graph with a different selection.\n" + "\n".join(differences)
-    return "Approved by Conan — the graph selects every exact binary for these profiles."
+        return "Fail", "Conan resolved the graph with a different selection.\n" + "\n".join(differences)
+    return "Pass", "Approved by Conan — the graph selects every exact binary for these profiles."
 
 
 class Resolver:
@@ -129,6 +129,8 @@ class Resolver:
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Remove", command=self.remove).pack(side="left")
         ttk.Button(buttons, text="Compare shared dependencies", command=self.report).pack(side="left")
+        self.light = ttk.Label(buttons, text="●  Ready", foreground="#666666")
+        self.light.pack(side="left", padx=6)
         self.output = ScrolledText(right, height=15, wrap="word", state="disabled")
         self.output.pack(fill="both", expand=True)
         self.status = tk.StringVar()
@@ -284,7 +286,9 @@ class Resolver:
             self.selected.delete(key)
         self.write("")
 
-    def write(self, text):
+    def write(self, text, state="Ready"):
+        color = {"Pass": "#16723c", "Fail": "#b12222"}.get(state, "#666666")
+        self.light.configure(text=f"●  {state}", foreground=color)
         self.graph_stop.set()
         self.graph_stop = threading.Event()
         self.output.configure(state="normal")
@@ -309,17 +313,18 @@ class Resolver:
                 lines.append(f"No recorded requirements available for {key}.")
         lines.append("Evidence is package-ID metadata. Omitted dependencies and historical build details can be unknown.")
         evidence = "\n".join(lines)
-        self.write("Checking Conan graph…\n\n" + evidence)
+        self.write("Checking Conan graph…\n\n" + evidence, "Checking")
         token = self.graph_stop
         picks = tuple(self.records)
         remote = self.remote.get()
 
         def check():
             try:
-                verdict = check_graph(picks, remote, self.profile_args, token)
+                state, verdict = check_graph(picks, remote, self.profile_args, token)
             except Exception as exc:
-                verdict = f"Conan check inconclusive — {exc}"
-            self.events.put((token, self.write, verdict + "\n\nRecorded requirements\n" + evidence))
+                state, verdict = "Inconclusive", f"Conan check inconclusive — {exc}"
+            self.events.put((token, lambda text: self.write(text, state),
+                             verdict + "\n\nRecorded requirements\n" + evidence))
         threading.Thread(target=check, daemon=True).start()
 
 
