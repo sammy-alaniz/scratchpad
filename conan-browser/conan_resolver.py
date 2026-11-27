@@ -50,7 +50,7 @@ def format_evidence(records):
     names = {key: split_ref(key)[0] for key in records}
     counts = Counter(names.values())
     labels = {key: key if counts[name] > 1 else name for key, name in names.items()}
-    lines = ["Resolving packages", *labels.values()]
+    lines = ["Resolving packages", *records]
     results = compare(records)
     descriptions = {
         "Same recorded version": "MATCH",
