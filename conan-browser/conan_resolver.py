@@ -161,6 +161,12 @@ class Resolver:
         panes.add(right, weight=1)
         self.tree = self.listing(left, "Project / version / uploaded binary")
         self.tree.bind("<<TreeviewOpen>>", self.expand)
+        self.version_menu = tk.Menu(root, tearoff=False)
+        self.version_menu.add_command(label="Add latest package ID")
+        self.tree.bind("<Button-3>", self.version_actions)
+        if root.tk.call("tk", "windowingsystem") == "aqua":
+            self.tree.bind("<Button-2>", self.version_actions)
+            self.tree.bind("<Control-Button-1>", self.version_actions)
         actions = ttk.Frame(left)
         actions.pack(fill="x")
         ttk.Button(actions, text="Add selected binary", command=self.add).pack(side="left")
@@ -280,10 +286,26 @@ class Resolver:
             for version in self.tree.get_children(project):
                 self.tree.item(version, open=False)
 
+    def version_actions(self, event):
+        ref = self.tree.identify_row(event.y)
+        if ref not in self.catalog:
+            return
+        self.tree.selection_set(ref)
+        self.tree.focus(ref)
+        self.version_menu.entryconfigure(0, command=lambda: self.read_version(ref, add_latest=True))
+        try:
+            self.version_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.version_menu.grab_release()
+        return "break"
+
     def expand(self, _):
         ref = self.tree.focus()
         if "/" not in ref or ref in self.binaries or ref in self.loaded:
             return
+        self.read_version(ref)
+
+    def read_version(self, ref, add_latest=False):
         remote = self.remote.get()
 
         def display(record):
@@ -291,7 +313,7 @@ class Resolver:
                 return
             self.tree.delete(*self.tree.get_children(ref))
             self.loaded.add(ref)
-            count = 0
+            uploads = {}
             for rev, recipe in record.get("revisions", {}).items():
                 for pid, pkg in recipe.get("packages", {}).items():
                     info = pkg.get("info")
@@ -310,13 +332,29 @@ class Resolver:
                         exact = f"{ref}#{rev}:{pid}#{prev}"
                         self.tree.insert(ref, "end", iid=exact, text=f"{pid} ({when}){hint} · RREV {rev} · PREV {prev}")
                         self.binaries[exact] = (info, when)
-                        count += 1
-            self.status.set(f"{ref} · {count} uploaded binaries. Select one to add it.")
+                        uploads[exact] = stamp
+            if not uploads:
+                self.status.set(f"{ref} has no uploaded binaries.")
+            elif not add_latest:
+                self.status.set(f"{ref} · {len(uploads)} uploaded binaries. Select one to add it.")
+            else:
+                if len(uploads) > 1 and None in uploads.values():
+                    self.status.set(f"Missing upload timestamps for {ref}. Expand the version to choose a binary.")
+                    return
+                latest = max(uploads.values())
+                matches = [key for key, stamp in uploads.items() if stamp == latest]
+                if len(matches) > 1:
+                    self.status.set(f"{len(matches)} binaries share the latest timestamp for {ref}. Expand to choose one.")
+                    return
+                self.add(matches[0])
+                self.selected.selection_set(matches[0])
+                self.selected.see(matches[0])
+                self.status.set(f"Latest binary selected for {ref}.")
         self.run(lambda stop: inventory(remote, ref + "#*:*#*", stop).get(ref, {}),
                  display, f"Reading {ref}…")
 
-    def add(self):
-        key = self.tree.focus()
+    def add(self, key=None):
+        key = key or self.tree.focus()
         if key not in self.binaries:
             self.status.set("Expand a version and select a binary with a package ID.")
             return
