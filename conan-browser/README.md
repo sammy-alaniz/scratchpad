@@ -12,4 +12,4 @@ The browser reuses your Conan credentials and saves its search index in `~/.cona
 
 [Conan 2.11.0 source](https://github.com/conan-io/conan/tree/2.11.0)
 
-Run `python upload_timeline.py` from this directory to view indexed recipe and binary revisions by UTC day. Click a day for exact timestamps and references. The timeline opens a single saved index automatically. Use **Open index** to choose another, or pass a SQLite file path when launching. Refresh rereads the index as the browser adds records.
+Run `python upload_timeline.py` from this directory to view indexed recipe and binary revisions by UTC day. Select UTC From and Through dates or times with the calendars and click **Apply range**. Through includes the selected day or minute. Click a bar for exact timestamps and references. Previous and Next move by the selected duration. The timeline opens a single saved index automatically. Use **Open index** to choose another, or pass a SQLite file path when launching. Refresh rereads the index as the browser adds records.
