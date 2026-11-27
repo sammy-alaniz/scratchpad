@@ -1181,8 +1181,8 @@ class Browser:
             package_ids = set()
             binary_revisions = 0
             for recipe in revisions.values():
-                for pid, package in recipe.get("packages", {}).items():
-                    package_ids.add(pid)
+                for package_id, package in recipe.get("packages", {}).items():
+                    package_ids.add(package_id)
                     binary_revisions += len(package.get("revisions", {}))
             self.version_stats.set(
                 f"This version · Binary revisions: {binary_revisions} · "
@@ -1219,9 +1219,18 @@ class Browser:
         rev = self.rev.get()
         self.lookup_links(ref, rev)
         packages = self.record["revisions"][rev].get("packages", {})
-        self.packages["values"] = sorted(packages)
-        self.pid.set(pid or next(iter(sorted(packages)), ""))
-        self.current = (ref, rev, self.pid.get(), prev)
+        labels = {}
+        for package_id in sorted(packages):
+            revisions = packages[package_id].get("revisions", {})
+            latest = max((r["timestamp"] for r in revisions.values() if r.get("timestamp") is not None),
+                         default=None)
+            date = (dt.datetime.fromtimestamp(latest, dt.timezone.utc).strftime("%Y-%m-%d UTC")
+                    if latest is not None else "date unavailable")
+            labels[package_id] = f"{package_id} ({date})"
+        self.packages["values"] = list(labels.values())
+        selected = pid or next(iter(labels), "")
+        self.pid.set(labels.get(selected, selected))
+        self.current = (ref, rev, selected, prev)
         self.choose_binary(prev, explicit=False)
         if explicit:
             self.configure_scope("Recipe revision")
@@ -1229,7 +1238,7 @@ class Browser:
     def choose_binary(self, prev="", explicit=True):
         self.clear_deps()
         ref, rev = self.current[:2]
-        pid = self.pid.get()
+        pid = self.pid.get().partition(" ")[0]
         self.current = (ref, rev, pid, prev)
         self.configure_scope("Package ID" if explicit and pid else self.scope.get())
         self.details.set(ref + (f"\nSelected binary revision  {prev}" if prev else ""))
