@@ -1,0 +1,264 @@
+"""Compare shared requirements recorded by uploaded Conan 2.11.0 binaries."""
+import argparse
+from collections import defaultdict
+import queue
+import threading
+import tkinter as tk
+from tkinter import ttk
+from tkinter.scrolledtext import ScrolledText
+
+from conan_browser import command, inventory, reference_key, split_ref, REQUIREMENT_KINDS
+
+
+def compare(records):
+    """Classify only shared requirements; preserve each consumer's published evidence."""
+    groups = defaultdict(lambda: defaultdict(list))
+    for consumer, info in records.items():
+        for section, kind in REQUIREMENT_KINDS:
+            for raw in (info or {}).get(section, []):
+                name = split_ref(raw)[0].partition("/")[0]
+                groups[kind, name][consumer].append(raw)
+
+    results = []
+    for (kind, name), consumers in sorted(groups.items()):
+        if len(consumers) < 2:
+            continue
+        coordinates = [split_ref(raw) for requirements in consumers.values() for raw in requirements]
+        versions = [ref.partition("/")[2].partition("@")[0] for ref, *_ in coordinates]
+        parts = [v.split(".") for v in versions]
+        masked = any(not v or any(p in ("Y", "Z", "*") for p in v.split(".")) for v in versions)
+        if masked:
+            # Compare only concrete positions. An absent or masked component supplies no evidence.
+            conflict = any(len({p[i] for p in parts if len(p) > i and p[i] not in ("", "Y", "Z", "*")}) > 1
+                           for i in range(max(map(len, parts))))
+            verdict = "Version mismatch" if conflict else "Inconclusive — reduced version"
+        elif len(set(versions)) > 1:
+            verdict = "Version mismatch"
+        elif len({ref for ref, *_ in coordinates}) > 1:
+            verdict = "Same recorded version, different recipe reference"
+        elif any(len({row[i] for row in coordinates if row[i]}) > 1 for i in (1, 2, 3)):
+            verdict = "Same recorded version, different build"
+        else:
+            verdict = "Same recorded version"
+        results.append((kind, name, verdict, consumers))
+    return results
+
+
+class Resolver:
+    def __init__(self, root, host=None, build=None):
+        self.root = root
+        self.stop = threading.Event()
+        self.events = queue.Queue()
+        self.records = {}
+        self.catalog = []
+        self.loaded = set()
+        self.binaries = {}
+        root.title("Conan Resolver")
+        root.geometry("1100x680")
+        bar = ttk.Frame(root, padding=6)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="Remote").pack(side="left")
+        self.remote = ttk.Combobox(bar, state="readonly")
+        self.remote.pack(side="left", padx=5)
+        self.remote.bind("<<ComboboxSelected>>", lambda _: self.load_remote())
+        ttk.Label(bar, text="Find project").pack(side="left")
+        self.query = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.query).pack(side="left", padx=5)
+        self.query.trace_add("write", lambda *_: self.show_catalog())
+        self.profile_note = tk.StringVar()
+        ttk.Label(root, textvariable=self.profile_note, padding=4).pack(anchor="w")
+        panes = ttk.Panedwindow(root, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        left, right = ttk.Frame(panes), ttk.Frame(panes)
+        panes.add(left, weight=1)
+        panes.add(right, weight=1)
+        self.tree = self.listing(left, "Project / version / uploaded binary")
+        self.tree.bind("<<TreeviewOpen>>", self.expand)
+        ttk.Button(left, text="Add selected binary", command=self.add).pack()
+        self.selected = self.listing(right, "Selected binaries")
+        buttons = ttk.Frame(right)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Remove", command=self.remove).pack(side="left")
+        ttk.Button(buttons, text="Compare shared dependencies", command=self.report).pack(side="left")
+        self.output = ScrolledText(right, height=15, wrap="word", state="disabled")
+        self.output.pack(fill="both", expand=True)
+        self.status = tk.StringVar()
+        ttk.Label(root, textvariable=self.status, wraplength=1000, padding=5).pack(anchor="w")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.after(60, self.poll)
+
+        def discover(stop):
+            if command(["--version"], stop, False) != "Conan version 2.11.0":
+                raise ValueError("Conan 2.11.0 is required.")
+            args = ["profile", "show"]
+            if host:
+                args.extend(["-pr:h", host])
+            if build:
+                args.extend(["-pr:b", build])
+            profiles = command(args, stop)
+            remotes = command(["remote", "list"], stop)
+            return profiles, [r["name"] for r in remotes if r["enabled"]]
+
+        self.run(discover, self.connected, "Reading Conan profiles and remotes…")
+
+    def listing(self, parent, title):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(frame, selectmode="browse")
+        tree.heading("#0", text=title)
+        tree.column("#0", width=800, stretch=False)
+        for orient, side in (("vertical", "right"), ("horizontal", "bottom")):
+            axis = "y" if orient == "vertical" else "x"
+            scroll = ttk.Scrollbar(frame, orient=orient, command=getattr(tree, axis + "view"))
+            tree.configure(**{axis + "scrollcommand": scroll.set})
+            scroll.pack(side=side, fill=axis)
+        tree.pack(fill="both", expand=True)
+        return tree
+
+    def run(self, operation, display, message):
+        self.stop.set()
+        token = self.stop = threading.Event()
+        self.status.set(message)
+
+        def work():
+            try:
+                value = operation(token)
+                self.events.put((token, display, value))
+            except Exception as exc:
+                self.events.put((token, self.status.set, str(exc)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def poll(self):
+        while not self.events.empty():
+            token, callback, value = self.events.get_nowait()
+            if token is self.stop:
+                callback(value)
+        self.root.after(60, self.poll)
+
+    def close(self):
+        self.stop.set()
+        self.root.destroy()
+
+    def connected(self, result):
+        self.profiles, names = result
+        summaries = []
+        for context in ("host", "build"):
+            settings = self.profiles[context]["settings"]
+            summaries.append(f"{context.title()}: {settings.get('os', '—')} / {settings.get('arch', '—')}")
+        self.profile_note.set("    ".join(summaries))
+        self.remote["values"] = names
+        if names:
+            self.remote.current(0)
+            self.load_remote()
+        else:
+            self.status.set("No enabled Conan remotes.")
+
+    def load_remote(self):
+        remote = self.remote.get()
+        self.records.clear()
+        self.selected.delete(*self.selected.get_children())
+        self.write("")
+        self.catalog = []
+        self.show_catalog()
+        self.run(lambda stop: sorted(inventory(remote, "*", stop), key=reference_key),
+                 self.set_catalog, "Listing remote projects…")
+
+    def set_catalog(self, refs):
+        self.catalog = refs
+        self.show_catalog()
+        self.status.set("Expand a version to choose an uploaded binary.")
+
+    def show_catalog(self):
+        self.tree.delete(*self.tree.get_children())
+        self.binaries.clear()
+        self.loaded.clear()
+        for ref in self.catalog:
+            if self.query.get().lower() not in ref.lower():
+                continue
+            project, version = ref.split("/", 1)
+            if not self.tree.exists(project):
+                self.tree.insert("", "end", iid=project, text=project, open=bool(self.query.get()))
+            self.tree.insert(project, "end", iid=ref, text=version)
+            self.tree.insert(ref, "end", text="Expand to load binaries")
+
+    def expand(self, _):
+        ref = self.tree.focus()
+        if "/" not in ref or ref in self.binaries or ref in self.loaded:
+            return
+        remote = self.remote.get()
+
+        def display(record):
+            if not self.tree.exists(ref):
+                return
+            self.tree.delete(*self.tree.get_children(ref))
+            self.loaded.add(ref)
+            count = 0
+            for rev, recipe in record.get("revisions", {}).items():
+                for pid, pkg in recipe.get("packages", {}).items():
+                    info = pkg.get("info")
+                    settings = (info or {}).get("settings", {})
+                    labels = []
+                    for context, profile in self.profiles.items():
+                        expected = profile["settings"]
+                        common = settings.keys() & expected.keys()
+                        if common and all(settings[k] == expected[k] for k in common):
+                            labels.append(context)
+                    hint = f" · {', '.join(labels)} settings" if labels else ""
+                    for prev in pkg.get("revisions", {}):
+                        exact = f"{ref}#{rev}:{pid}#{prev}"
+                        self.tree.insert(ref, "end", iid=exact, text=f"{pid}{hint} · RREV {rev} · PREV {prev}")
+                        self.binaries[exact] = info
+                        count += 1
+            self.status.set(f"{ref} · {count} uploaded binaries. Select one to add it.")
+        self.run(lambda stop: inventory(remote, ref + "#*:*#*", stop).get(ref, {}),
+                 display, f"Reading {ref}…")
+
+    def add(self):
+        key = self.tree.focus()
+        if key not in self.binaries:
+            self.status.set("Expand a version and select a binary with a package ID.")
+            return
+        if key not in self.records:
+            self.records[key] = self.binaries[key]
+            self.selected.insert("", "end", iid=key, text=key)
+            self.write("")
+
+    def remove(self):
+        for key in self.selected.selection():
+            self.records.pop(key)
+            self.selected.delete(key)
+        self.write("")
+
+    def write(self, text):
+        self.output.configure(state="normal")
+        self.output.delete("1.0", "end")
+        self.output.insert("1.0", text)
+        self.output.configure(state="disabled")
+
+    def report(self):
+        if len(self.records) < 2:
+            self.write("Select at least two uploaded binaries.")
+            return
+        lines = []
+        for kind, name, verdict, consumers in compare(self.records):
+            lines.append(f"{name} ({kind}) — {verdict}")
+            for source, raws in consumers.items():
+                lines.append(f"  {source}\n    {', '.join(raws)}")
+            lines.append("")
+        if not lines:
+            lines.append("No shared dependency appears in the supplied requirement records.")
+        for key, info in self.records.items():
+            if not any((info or {}).get(section) for section, _ in REQUIREMENT_KINDS):
+                lines.append(f"No recorded requirements available for {key}.")
+        lines.append("Evidence is package-ID metadata. Omitted dependencies and historical build details can be unknown.")
+        self.write("\n".join(lines))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host-profile", help="Existing Conan host profile (default: Conan configuration)")
+    parser.add_argument("--build-profile", help="Existing Conan build profile (default: Conan configuration)")
+    args = parser.parse_args()
+    window = tk.Tk()
+    Resolver(window, args.host_profile, args.build_profile)
+    window.mainloop()
