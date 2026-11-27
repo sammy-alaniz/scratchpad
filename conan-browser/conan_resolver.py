@@ -120,7 +120,10 @@ class Resolver:
         panes.add(right, weight=1)
         self.tree = self.listing(left, "Project / version / uploaded binary")
         self.tree.bind("<<TreeviewOpen>>", self.expand)
-        ttk.Button(left, text="Add selected binary", command=self.add).pack()
+        actions = ttk.Frame(left)
+        actions.pack(fill="x")
+        ttk.Button(actions, text="Add selected binary", command=self.add).pack(side="left")
+        ttk.Button(actions, text="Collapse all", command=self.collapse_all).pack(side="right")
         self.selected = self.listing(right, "Selected binaries")
         buttons = ttk.Frame(right)
         buttons.pack(fill="x")
@@ -222,6 +225,12 @@ class Resolver:
                 self.tree.insert("", "end", iid=project, text=project, open=bool(self.query.get()))
             self.tree.insert(project, "end", iid=ref, text=version)
             self.tree.insert(ref, "end", text="Expand to load binaries")
+
+    def collapse_all(self):
+        for project in self.tree.get_children():
+            self.tree.item(project, open=False)
+            for version in self.tree.get_children(project):
+                self.tree.item(version, open=False)
 
     def expand(self, _):
         ref = self.tree.focus()
