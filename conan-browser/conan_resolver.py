@@ -13,7 +13,7 @@ from conan_browser import command, inventory, reference_key, split_ref, REQUIREM
 
 
 def compare(records):
-    """Classify only shared requirements; preserve each consumer's published evidence."""
+    """Compare recorded requirements with one another and with selected binaries."""
     groups = defaultdict(lambda: defaultdict(list))
     for consumer, info in records.items():
         for section, kind in REQUIREMENT_KINDS:
@@ -21,11 +21,17 @@ def compare(records):
                 name = split_ref(raw)[0].partition("/")[0]
                 groups[kind, name][consumer].append(raw)
 
+    selected_by_name = defaultdict(list)
+    for source in records:
+        selected_by_name[split_ref(source)[0].partition("/")[0]].append(source)
+
     results = []
     for (kind, name), consumers in sorted(groups.items()):
-        if len(consumers) < 2:
+        selected = [source for source in selected_by_name[name] if any(c != source for c in consumers)]
+        if len(consumers) < 2 and not selected:
             continue
         coordinates = [split_ref(raw) for requirements in consumers.values() for raw in requirements]
+        coordinates.extend(split_ref(source) for source in selected)
         versions = [ref.partition("/")[2].partition("@")[0] for ref, *_ in coordinates]
         parts = [v.split(".") for v in versions]
         masked = any(not v or any(p in ("Y", "Z", "*") for p in v.split(".")) for v in versions)
@@ -42,7 +48,7 @@ def compare(records):
             verdict = "Same recorded version, different build"
         else:
             verdict = "Same recorded version"
-        results.append((kind, name, verdict, consumers))
+        results.append((kind, name, verdict, consumers, selected))
     return results
 
 
@@ -63,13 +69,17 @@ def format_evidence(records, upload_dates=None, differences_only=False):
         "Same recorded version, different recipe reference": "SAME VERSION, DIFFERENT RECIPE REFERENCE",
     }
     hidden = 0
-    for kind, name, verdict, consumers in results:
+    for kind, name, verdict, consumers, selected in results:
         if differences_only and verdict == "Same recorded version":
             hidden += 1
             continue
         heading = name if kind == "Package" else f"{name} ({kind})"
         lines.extend(["", f"{heading} ".ljust(48, "-")])
         for source, label in labels.items():
+            if source in selected:
+                lines.append(f"Selected binary: {source}")
+                if source not in consumers:
+                    continue
             if source in consumers:
                 lines.append(f"{label} uses {', '.join(consumers[source])}")
             elif records[source] is None:
