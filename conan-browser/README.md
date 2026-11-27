@@ -1,0 +1,13 @@
+# Conan Browser
+
+A Tkinter desktop browser for Conan 2.11.0 remotes. Launch it in an environment with Python, Tkinter, and the Conan 2.11.0 executable on PATH.
+
+```bash
+python conan_browser.py
+```
+
+Select a configured remote and expand a project to browse its versions. Search by reference, hash, or UTC upload date. The Recorded requirements and Used by tabs use metadata from uploaded binaries. Reduced versions can produce possible matches.
+
+The browser reuses your Conan credentials and saves its search index in `~/.conan_browser`. Choose 1–8 indexing workers (default 2). The indexing log shows progress, and the footer provides an estimate and Start/Pause controls. Refresh / Retry scans for changes. Reset remote index clears the selected account's saved inventory for that remote and scans again.
+
+[Conan 2.11.0 source](https://github.com/conan-io/conan/tree/2.11.0)
