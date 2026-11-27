@@ -11,3 +11,5 @@ Select a configured remote and expand a project to browse its versions. Search b
 The browser reuses your Conan credentials and saves its search index in `~/.conan_browser`. Choose 1–8 indexing workers (default 2). The indexing log shows progress, and the footer provides an estimate and Start/Pause controls. Refresh / Retry scans for changes. Reset remote index clears the selected account's saved inventory for that remote and scans again.
 
 [Conan 2.11.0 source](https://github.com/conan-io/conan/tree/2.11.0)
+
+Run `python upload_timeline.py` from this directory to view indexed recipe and binary revisions by UTC day. Click a day for exact timestamps and references. The timeline opens a single saved index automatically. Use **Open index** to choose another, or pass a SQLite file path when launching. Refresh rereads the index as the browser adds records.
