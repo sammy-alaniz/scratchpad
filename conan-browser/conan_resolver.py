@@ -1,6 +1,6 @@
 """Compare shared requirements recorded by uploaded Conan 2.11.0 binaries."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from tempfile import TemporaryDirectory
 import queue
@@ -44,6 +44,38 @@ def compare(records):
             verdict = "Same recorded version"
         results.append((kind, name, verdict, consumers))
     return results
+
+
+def format_evidence(records):
+    names = {key: split_ref(key)[0] for key in records}
+    counts = Counter(names.values())
+    labels = {key: key if counts[name] > 1 else name for key, name in names.items()}
+    lines = ["Resolving packages", *labels.values()]
+    results = compare(records)
+    descriptions = {
+        "Same recorded version": "MATCH",
+        "Version mismatch": "MISMATCH",
+        "Inconclusive — reduced version": "INCONCLUSIVE (exact version unknown)",
+        "Same recorded version, different build": "SAME VERSION, DIFFERENT BUILD",
+        "Same recorded version, different recipe reference": "SAME VERSION, DIFFERENT RECIPE REFERENCE",
+    }
+    for kind, name, verdict, consumers in results:
+        heading = name if kind == "Package" else f"{name} ({kind})"
+        lines.extend(["", f"{heading} ".ljust(48, "-")])
+        for source, label in labels.items():
+            if source in consumers:
+                lines.append(f"{label} uses {', '.join(consumers[source])}")
+            elif records[source] is None:
+                lines.append(f"{label}: package metadata unavailable")
+            else:
+                lines.append(f"{label}: no recorded use")
+        lines.extend([f"Result: {descriptions[verdict]}", "-" * 48])
+    if not results:
+        lines.extend(["", "No shared dependency appears in the supplied requirement records."])
+        for key, info in records.items():
+            if not any((info or {}).get(section) for section, _ in REQUIREMENT_KINDS):
+                lines.append(f"{labels[key]}: no recorded requirements available")
+    return "\n".join(lines)
 
 
 def check_graph(selected, remote, profile_args, stop):
@@ -300,19 +332,7 @@ class Resolver:
         if len(self.records) < 2:
             self.write("Select at least two uploaded binaries.")
             return
-        lines = []
-        for kind, name, verdict, consumers in compare(self.records):
-            lines.append(f"{name} ({kind}) — {verdict}")
-            for source, raws in consumers.items():
-                lines.append(f"  {source}\n    {', '.join(raws)}")
-            lines.append("")
-        if not lines:
-            lines.append("No shared dependency appears in the supplied requirement records.")
-        for key, info in self.records.items():
-            if not any((info or {}).get(section) for section, _ in REQUIREMENT_KINDS):
-                lines.append(f"No recorded requirements available for {key}.")
-        lines.append("Evidence is package-ID metadata. Omitted dependencies and historical build details can be unknown.")
-        evidence = "\n".join(lines)
+        evidence = format_evidence(self.records)
         self.write("Checking Conan graph…\n\n" + evidence, "Checking")
         token = self.graph_stop
         picks = tuple(self.records)
@@ -324,7 +344,7 @@ class Resolver:
             except Exception as exc:
                 state, verdict = "Inconclusive", f"Conan check inconclusive — {exc}"
             self.events.put((token, lambda text: self.write(text, state),
-                             verdict + "\n\nRecorded requirements\n" + evidence))
+                             verdict + "\n\n" + evidence))
         threading.Thread(target=check, daemon=True).start()
 
 
