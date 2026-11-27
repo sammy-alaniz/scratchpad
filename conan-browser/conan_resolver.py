@@ -46,7 +46,7 @@ def compare(records):
     return results
 
 
-def format_evidence(records, upload_dates=None):
+def format_evidence(records, upload_dates=None, differences_only=False):
     names = {key: split_ref(key)[0] for key in records}
     counts = Counter(names.values())
     labels = {key: key if counts[name] > 1 else name for key, name in names.items()}
@@ -62,7 +62,11 @@ def format_evidence(records, upload_dates=None):
         "Same recorded version, different build": "SAME VERSION, DIFFERENT BUILD",
         "Same recorded version, different recipe reference": "SAME VERSION, DIFFERENT RECIPE REFERENCE",
     }
+    hidden = 0
     for kind, name, verdict, consumers in results:
+        if differences_only and verdict == "Same recorded version":
+            hidden += 1
+            continue
         heading = name if kind == "Package" else f"{name} ({kind})"
         lines.extend(["", f"{heading} ".ljust(48, "-")])
         for source, label in labels.items():
@@ -73,6 +77,8 @@ def format_evidence(records, upload_dates=None):
             else:
                 lines.append(f"{label}: no recorded use")
         lines.extend([f"Result: {descriptions[verdict]}", "-" * 48])
+    if hidden:
+        lines.extend(["", f"Matching dependency sections hidden: {hidden}"])
     if not results:
         lines.extend(["", "No shared dependency appears in the supplied requirement records."])
         for key, info in records.items():
@@ -166,6 +172,11 @@ class Resolver:
         ttk.Button(buttons, text="Compare shared dependencies", command=self.report).pack(side="left")
         self.light = ttk.Label(buttons, text="●  Ready", foreground="#666666")
         self.light.pack(side="left", padx=6)
+        self.report_heading = ""
+        self.show_evidence = False
+        self.differences_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(right, text="Show differences only", variable=self.differences_only,
+                        command=self.render_report).pack(anchor="w")
         self.output = ScrolledText(right, height=15, wrap="word", state="disabled")
         self.output.pack(fill="both", expand=True)
         self.status = tk.StringVar()
@@ -326,6 +337,16 @@ class Resolver:
         self.light.configure(text=f"●  {state}", foreground=color)
         self.graph_stop.set()
         self.graph_stop = threading.Event()
+        self.report_heading = text
+        self.show_evidence = state != "Ready"
+        self.render_report()
+
+    def render_report(self):
+        text = self.report_heading
+        if self.show_evidence:
+            info = {key: record for key, (record, _) in self.records.items()}
+            dates = {key: when for key, (_, when) in self.records.items()}
+            text += "\n\n" + format_evidence(info, dates, self.differences_only.get())
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         self.output.insert("1.0", text)
@@ -335,10 +356,7 @@ class Resolver:
         if len(self.records) < 2:
             self.write("Select at least two uploaded binaries.")
             return
-        info = {key: record for key, (record, _) in self.records.items()}
-        dates = {key: when for key, (_, when) in self.records.items()}
-        evidence = format_evidence(info, dates)
-        self.write("Checking Conan graph…\n\n" + evidence, "Checking")
+        self.write("Checking Conan graph…", "Checking")
         token = self.graph_stop
         picks = tuple(self.records)
         remote = self.remote.get()
@@ -348,8 +366,7 @@ class Resolver:
                 state, verdict = check_graph(picks, remote, self.profile_args, token)
             except Exception as exc:
                 state, verdict = "Inconclusive", f"Conan check inconclusive — {exc}"
-            self.events.put((token, lambda text: self.write(text, state),
-                             verdict + "\n\n" + evidence))
+            self.events.put((token, lambda text: self.write(text, state), verdict))
         threading.Thread(target=check, daemon=True).start()
 
 
