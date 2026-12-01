@@ -8,6 +8,7 @@ Index workers sets the parallel recipe reads for each new batch (1–8, default 
 https://github.com/conan-io/conan/blob/2.11.0/conan/cli/commands/list.py
 https://github.com/conan-io/conan/blob/2.11.0/conans/model/info.py
 """
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ast
 import tempfile
@@ -177,6 +178,31 @@ def artifacts(ref, data):
                 yield ref, rev, pid, prev, binary.get("timestamp"), "Binary revision"
 
 
+def merge_record(saved, current):
+    """Retain immutable upload coordinates that vanished from the latest listing."""
+    merged = dict(saved)
+    for key, value in current.items():
+        if key in ("revisions", "packages"):
+            children = dict(saved.get(key, {}))
+            for coordinate, child in value.items():
+                children[coordinate] = merge_record(children.get(coordinate, {}), child)
+            merged[key] = children
+        else:
+            merged[key] = value
+    return merged
+
+
+def item_refs(ref, record):
+    yield ref, "version"
+    for _, rev, pid, prev, _, kind in artifacts(ref, record):
+        key = ref + "#" + rev
+        if pid:
+            key += ":" + pid
+        if prev:
+            key += "#" + prev
+        yield key, kind.lower()
+
+
 def day(value, end=False):
     if not value.strip():
         return None
@@ -309,6 +335,12 @@ class Index:
             );
             CREATE INDEX IF NOT EXISTS requirements_by_project ON requirements(project);
             CREATE TABLE IF NOT EXISTS records(ref TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS missing_history(
+                id INTEGER PRIMARY KEY, coordinate TEXT NOT NULL, kind TEXT NOT NULL,
+                missing_since TEXT NOT NULL, returned TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS currently_missing ON missing_history(coordinate)
+                WHERE returned IS NULL;
             CREATE TABLE IF NOT EXISTS preferences(
                 id INTEGER PRIMARY KEY CHECK(id = 1), exclusions TEXT NOT NULL
             );
@@ -429,6 +461,58 @@ class Index:
                 raise StaleScan("Cannot mark an incomplete inventory as complete. Reopen this remote to resume.")
             self.db.execute("UPDATE scan SET owner = '', saved = ?", (stamp,))
         return stamp
+
+    def begin_update(self):
+        token = uuid.uuid4().hex
+        with self.db:
+            claimed = self.db.execute("UPDATE scan SET owner=? WHERE ready=1 AND saved!=''", (token,))
+            if not claimed.rowcount:
+                raise StaleScan("Complete the initial scan before updating.")
+            self.db.execute("DROP TABLE IF EXISTS temp.update_records")
+            self.db.execute("CREATE TEMP TABLE update_records(ref TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        return token
+
+    def stage_update(self, ref, record):
+        with self.db:
+            self.db.execute("INSERT INTO temp.update_records VALUES (?,?)", (ref, json.dumps(record)))
+
+    def commit_update(self, token):
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        added = Counter()
+        with self.db:
+            self._claim_write(token)
+            missing = {key for key, in self.db.execute(
+                "SELECT coordinate FROM missing_history WHERE returned IS NULL")}
+            vanished = []
+            returned = []
+            refs = self.db.execute("SELECT ref FROM records UNION SELECT ref FROM temp.update_records").fetchall()
+            for ref, in refs:
+                original, observed = self.db.execute("""
+                    SELECT (SELECT data FROM records WHERE ref=?),
+                           (SELECT data FROM temp.update_records WHERE ref=?)
+                """, (ref, ref)).fetchone()
+                old = json.loads(original) if original is not None else {}
+                new = json.loads(observed) if observed is not None else {}
+                before = dict(item_refs(ref, old)) if original is not None else {}
+                after = dict(item_refs(ref, new)) if observed is not None else {}
+                vanished.extend((key, before[key], stamp) for key in before.keys() - after.keys() - missing)
+                returned.extend((stamp, key) for key in after.keys() & missing)
+                added.update(after[key] for key in after.keys() - before.keys())
+                if original is None:
+                    self._insert_items([(ref, "", "", "", None, "Recipe")])
+                if observed is None or (original is not None and new == old):
+                    continue
+                merged = merge_record(old, new)
+                if original is None or merged != old:
+                    self.db.execute("DELETE FROM items WHERE ref=? AND kind!='Recipe'", (ref,))
+                    self._insert_items(artifacts(ref, merged))
+                    self._replace_requirements(ref, merged)
+                    self.db.execute("INSERT OR REPLACE INTO records VALUES (?,?)", (ref, json.dumps(merged)))
+            self.db.executemany("INSERT INTO missing_history(coordinate,kind,missing_since) VALUES (?,?,?)", vanished)
+            self.db.executemany("UPDATE missing_history SET returned=? WHERE coordinate=? AND returned IS NULL", returned)
+            self.db.execute("UPDATE scan SET owner='', saved=?", (stamp,))
+            self.db.execute("DROP TABLE temp.update_records")
+        return added, len(vanished), len(returned)
 
     def clear(self):
         self.start_scan(reset=True)
@@ -601,6 +685,9 @@ class Browser:
         ttk.Label(bar, textvariable=self.url).pack(side="left")
         self.reset_button = ttk.Button(bar, text="Reset remote index", command=self.reset_cache, state="disabled")
         self.reset_button.pack(side="right", padx=6)
+        self.update_button = ttk.Button(bar, text="Update DB", state="disabled",
+                                       command=lambda: self.refresh(update=True))
+        self.update_button.pack(side="right")
         ttk.Button(bar, text="Refresh / Retry", command=self.discover).pack(side="right")
 
         bar = ttk.Frame(root, padding=8)
@@ -638,6 +725,9 @@ class Browser:
         self.tabs.add(users, text="Used by")
         self.settings_tab = ttk.Frame(self.tabs, padding=8)
         self.tabs.add(self.settings_tab, text="Edit search settings")
+        self.history_tab = ttk.Frame(self.tabs)
+        self.tabs.add(self.history_tab, text="Removal history")
+        self.removals = self.tree(self.history_tab, "Missing from remote listing", ("Kind", "Detected UTC", "Seen again UTC"))
         self.project_names = None
         self.projects_status = tk.StringVar(value="Projects to index")
         header = ttk.Frame(self.settings_tab)
@@ -838,7 +928,16 @@ class Browser:
         self.log(self.status.get())
         self.update_users()
 
+    def show_removals(self):
+        self.removals.delete(*self.removals.get_children())
+        for key, kind, stamp, returned in self.index.db.execute(
+                "SELECT coordinate,kind,missing_since,returned FROM missing_history ORDER BY id DESC"):
+            self.removals.insert("", "end", text=key, values=(kind, stamp, returned or "—"))
+
     def tab_changed(self, _):
+        if self.tabs.select() == str(self.history_tab):
+            self.show_removals()
+            return
         if self.tabs.select() == str(self.settings_tab):
             if self.project_names is None and "projects" not in self.jobs:
                 self.load_projects()
@@ -938,7 +1037,9 @@ class Browser:
             self.cancel("discover")
             self.refresh(force=True, reset=True)
 
-    def refresh(self, force=False, reset=False):
+    def refresh(self, force=False, reset=False, update=False):
+        self.update_button.state(["disabled"])
+        self.removals.delete(*self.removals.get_children())
         if "inventory" in self.jobs and self.coverage == "Indexing":
             self.log("Previous scan interrupted.")
         self.cancel("inventory")
@@ -980,10 +1081,16 @@ class Browser:
             self.apply_button.state(["!disabled"])
             if self.tabs.select() == str(self.settings_tab):
                 self.load_projects()
+            if self.tabs.select() == str(self.history_tab):
+                self.show_removals()
             resume = False
             done = set()
             refs = []
-            if reset:
+            if update:
+                generation = cache.begin_update()
+                self.refs = cache.snapshot()[2]
+                self.search()
+            elif reset:
                 generation = cache.start_scan(reset=True)
                 self.log(f"{remote} · Cleared saved inventory.")
             else:
@@ -1018,14 +1125,16 @@ class Browser:
 
         if patterns:
             self.scan_origin += " · project exclusions active"
+        if update:
+            self.scan_origin = "Update DB"
         worker_count = int(self.workers.get())
         changes = self.worker_changes = queue.SimpleQueue()
         self.log(f"{remote} · {self.status.get()} · up to {worker_count} indexing workers")
         if resume:
             self.begin_estimate(len(done), len(refs))
         else:
-            self.status.set("New scan · listing projects…")
-        self.pause_button.state(["!disabled"])
+            self.status.set(f"{self.scan_origin} · listing projects…")
+        self.pause_button.state(["disabled"] if update else ["!disabled"])
 
         def task(stop, emit):
             # A listing can sign in through Conan's configured credential provider.
@@ -1034,6 +1143,8 @@ class Browser:
                 accounts = remote_accounts(stop)
                 if (accounts.get(remote) or "") == account:
                     return True
+                if update:
+                    raise ValueError("Remote account changed. Reopen the remote before updating.")
                 emit(self.account_changed, accounts)
                 return False
 
@@ -1049,13 +1160,17 @@ class Browser:
                 if not same_account():
                     return
                 total = len(pending)
-                emit(self.catalog, generation, pending, monotonic())
+                if not update:
+                    emit(self.catalog, generation, pending, monotonic())
 
             def fetch_record(ref):
                 if stop.is_set():
                     raise Cancelled()
                 emit(self.log, f"Reading {ref}")
-                return inventory(remote, ref + "#*:*#*", stop).get(ref, {})
+                result = inventory(remote, ref + "#*:*#*", stop)
+                if update and ref not in result:
+                    raise ValueError("Reference changed during listing. Retry Update DB.")
+                return result.get(ref, {})
 
             completed = total - len(pending)
             # Keep outstanding requests bounded. Check the Conan account after
@@ -1102,14 +1217,23 @@ class Browser:
                     measured_count += len(records)
                     for ref, record in records:
                         completed += 1
-                        emit(self.indexed, generation, ref, record, completed, total)
+                        if update:
+                            emit(self.index.stage_update, ref, record)
+                        else:
+                            emit(self.indexed, generation, ref, record, completed, total)
                     if records and measured_seconds > 0:
                         emit(self.show_rate, limit, measured_count / measured_seconds, completed, total)
                     if error is not None:
                         raise ValueError(error)
-            emit(self.scan_complete, generation, total)
+            if update:
+                emit(self.update_complete, generation)
+            else:
+                emit(self.scan_complete, generation, total)
 
         def failed(message):
+            if update:
+                self.finished(f"Update DB stopped. Saved inventory retained. {message}", True)
+                return
             self.finished(f"Index incomplete. {message}\nFor login errors run conan remote login {remote}, then Refresh / Retry.")
         self.run("inventory", task, failed)
 
@@ -1138,6 +1262,18 @@ class Browser:
         self.log(f"{summary} · {count}/{total}")
         self.status.set(f"{self.scan_origin} · {count} / {total} · {summary} · about {estimate} remaining")
 
+    def update_complete(self, generation):
+        added, missing, returned = self.index.commit_update(generation)
+        self.refs = self.index.snapshot()[2]
+        self.reset_detail()
+        self.history.clear()
+        self.search()
+        if self.tabs.select() == str(self.history_tab):
+            self.show_removals()
+        summary = ", ".join(f"{count} new {kind}(s)" for kind, count in sorted(added.items()))
+        self.finished(f"Update DB complete · {summary or 'no new uploads'} · "
+                      f"{missing} newly missing · {returned} seen again. See Removal history.", True)
+
     def scan_complete(self, generation, total):
         saved_at = self.index.finish_scan(generation)
         self.finished(f"Index complete · {self.scan_origin} · {total} references · saved {saved_at}", True)
@@ -1146,6 +1282,7 @@ class Browser:
         self.log(message if complete else "Scan incomplete. See status below for the error.")
         self.pause_button.state(["disabled"])
         self.start_button.state(["!disabled"] if self.remote.get() else ["disabled"])
+        self.update_button.state(["!disabled"] if complete else ["disabled"])
         self.coverage = "Complete" if complete else "Index incomplete"
         self.status.set(message)
         self.update_users()
