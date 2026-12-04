@@ -75,7 +75,8 @@ def time_stamp():
     return submessage(INFO_TS, struct.pack("<II", seconds, fraction))
 
 
-def participant_announcement(header, prefix, domain, address, port, sequence):
+def participant_announcement(header, prefix, domain, address, port, sequence,
+                             builtin_endpoints=BUILTIN_READERS | 0x03):
     locator = struct.pack("<iI", 1, port) + bytes(12) + socket.inet_aton(address)
     payload = b"\x00\x03\x00\x00" + b"".join((
         parameter(PID_PARTICIPANT_GUID, prefix + PARTICIPANT_ENTITY),
@@ -85,7 +86,7 @@ def participant_announcement(header, prefix, domain, address, port, sequence):
         parameter(PID_METATRAFFIC_UNICAST_LOCATOR, locator),
         parameter(0x0031, locator),  # Default unicast locator
         parameter(0x0002, struct.pack("<iI", 12, 0)),  # Participant lease
-        parameter(0x0058, struct.pack("<I", BUILTIN_READERS | 0x03)),
+        parameter(0x0058, struct.pack("<I", builtin_endpoints)),
         parameter(PID_SENTINEL, b""),
     ))
     body = struct.pack("<HH", 0, 16) + UNKNOWN_READER + SPDP_WRITER
@@ -234,6 +235,8 @@ class WriterState:
 
 
 class TopicDiscovery:
+    builtin_endpoints = BUILTIN_READERS | 0x03
+
     def __init__(self, sock, domain):
         self.sock = sock
         self.domain = domain
@@ -249,7 +252,11 @@ class TopicDiscovery:
         self.sequence += 1
         return participant_announcement(
             self.header, self.prefix, self.domain, address, port, self.sequence,
+            self.builtin_endpoints,
         )
+
+    def announce(self, group):
+        self.sock.sendto(self.announcement(), group)
 
     def participant(self, prefix, body, flags, order, source):
         if not flags & 0x04:
@@ -274,15 +281,27 @@ class TopicDiscovery:
         self.peers[prefix] = address
         if new_peer:
             self.sock.sendto(self.announcement(), address)
+        return params, order
 
-    def record(self, state, sequence, payload, skip, writer):
+    def record(self, prefix, state, sequence, payload, skip, writer):
         state.mark(sequence, sequence)
         if payload and not skip:
-            params, order = parameter_list(payload)
-            topic = read_string(params.get(PID_TOPIC_NAME, b""), order)
-            type_name = read_string(params.get(PID_TYPE_NAME, b""), order)
-            if topic:
-                self.topics.setdefault((topic, type_name), set()).add(SEDP_WRITERS[writer])
+            self.sample_received(prefix, writer, sequence, payload)
+
+    def sample_received(self, prefix, writer, sequence, payload):
+        params, order = parameter_list(payload)
+        topic = read_string(params.get(PID_TOPIC_NAME, b""), order)
+        type_name = read_string(params.get(PID_TYPE_NAME, b""), order)
+        if topic:
+            self.topics.setdefault((topic, type_name), set()).add(SEDP_WRITERS[writer])
+
+    def reader_for(self, prefix, writer):
+        if writer in SEDP_WRITERS:
+            return writer[:3] + b"\xc7"
+        return None
+
+    def ack_destination(self, prefix, writer):
+        return self.peers[prefix]
 
     def endpoint(self, prefix, kind, body, flags, order):
         if kind in (DATA, DATA_FRAG):
@@ -297,14 +316,17 @@ class TopicDiscovery:
             sequence = sequence_number(body, 8, order)
         else:
             return
-        local_reader = writer[:3] + b"\xc7"
-        if writer not in SEDP_WRITERS or reader not in (UNKNOWN_READER, local_reader):
+        local_reader = self.reader_for(prefix, writer)
+        if local_reader is None or reader not in (UNKNOWN_READER, local_reader):
             return
         if sequence <= 0:
             return
         state = self.states.setdefault((prefix, writer), WriterState())
 
         if kind == HEARTBEAT:
+            destination = self.ack_destination(prefix, writer)
+            if destination is None:
+                return
             last = sequence_number(body, 16, order)
             if last < sequence - 1:
                 return
@@ -314,7 +336,7 @@ class TopicDiscovery:
                 body = local_reader + writer + ack
                 flags = 0x01 if missing else 0x03
                 self.sock.sendto(self.header + info + submessage(ACKNACK, body, flags),
-                                 self.peers[prefix])
+                                 destination)
         elif kind == GAP:
             base = sequence_number(body, 16, order)
             if base < sequence:
@@ -327,12 +349,13 @@ class TopicDiscovery:
         elif not state.has(sequence):
             if kind == DATA:
                 payload, disposed = data_payload(body, flags, order, 20)
-                self.record(state, sequence, payload, disposed or not flags & 0x04, writer)
+                self.record(prefix, state, sequence, payload, disposed or not flags & 0x04,
+                            writer)
             else:
                 sample = state.fragment(sequence, body, flags, order)
                 if sample is not None:
                     payload, skip = sample
-                    self.record(state, sequence, payload, skip, writer)
+                    self.record(prefix, state, sequence, payload, skip, writer)
 
     def receive(self, packet, source):
         prefix = packet[8:20]
@@ -353,7 +376,7 @@ class TopicDiscovery:
                 continue
 
 
-def discover(domain, interface, seconds):
+def run_discovery(domain, interface, seconds, create_discovery):
     group = (MULTICAST_GROUP, PORT_BASE + DOMAIN_GAIN * domain)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unicast, \
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as multicast, \
@@ -374,22 +397,27 @@ def discover(domain, interface, seconds):
         selector.register(multicast, selectors.EVENT_READ)
         selector.register(unicast, selectors.EVENT_READ)
 
-        discovery = TopicDiscovery(unicast, domain)
+        discovery = create_discovery(unicast, domain)
         next_send = time.monotonic()
-        deadline = next_send + seconds
-        print(f"Discovering DDS topics on domain {domain} for {seconds:g} seconds.",
-              file=sys.stderr, flush=True)
+        deadline = math.inf if seconds is None else next_send + seconds
         while True:
             now = time.monotonic()
             if now >= deadline:
                 break
             if now >= next_send:
-                unicast.sendto(discovery.announcement(), group)
+                discovery.announce(group)
                 next_send = now + 2
             for key, _ in selector.select(max(0, min(next_send, deadline) - time.monotonic())):
                 packet, source = key.fileobj.recvfrom(65535)
                 discovery.receive(packet, source)
-        return discovery.topics, len(discovery.peers)
+        return discovery
+
+
+def discover(domain, interface, seconds):
+    print(f"Discovering DDS topics on domain {domain} for {seconds:g} seconds.",
+          file=sys.stderr, flush=True)
+    discovery = run_discovery(domain, interface, seconds, TopicDiscovery)
+    return discovery.topics, len(discovery.peers)
 
 
 def main():
