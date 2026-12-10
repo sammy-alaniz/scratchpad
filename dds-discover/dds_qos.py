@@ -8,6 +8,7 @@ import math
 import struct
 import sys
 
+import dds_logging
 from dds_topics import (
     MAX_DOMAIN,
     PID_TOPIC_NAME,
@@ -164,6 +165,12 @@ class QosDiscovery(TopicDiscovery):
             "advertised_qos": advertised,
             "dds_defaults_if_omitted": defaults,
         }
+        dds_logging.log(1, "Observed %s %s for %r", role, guid.hex(), topic)
+        dds_logging.log(2, "QoS for %s: advertised=%s inferred_defaults=%s malformed_ids=%s",
+                        guid.hex(), advertised, defaults, list(invalid))
+        if dds_logging.verbosity >= 3:
+            dds_logging.log(3, "SEDP parameter IDs for %s: %s", guid.hex(),
+                            ", ".join(f"0x{pid:04x}" for pid in sorted(params)))
         if invalid:
             result["malformed_qos_parameters"] = invalid
         self.endpoints[guid] = sequence, result
@@ -178,11 +185,16 @@ def main():
     parser.add_argument("--seconds", type=float, default=15, help="scan time (default: 15)")
     parser.add_argument("--duration-unit", choices=("raw", "rtps", "nanoseconds"), default="raw",
                         help="interpret nonzero subsecond duration fields (default: raw)")
+    dds_logging.add_argument(parser)
     args = parser.parse_args()
+    dds_logging.configure(args.verbose)
     if not 0 <= args.domain <= MAX_DOMAIN:
         parser.error(f"domain must be between 0 and {MAX_DOMAIN}")
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("--seconds must be finite and positive")
+
+    dds_logging.log(1, "QoS topic filter: %r; duration unit: %s",
+                    args.topic, args.duration_unit)
 
     def create_discovery(sock, domain):
         return QosDiscovery(sock, domain, args.topic, args.duration_unit)

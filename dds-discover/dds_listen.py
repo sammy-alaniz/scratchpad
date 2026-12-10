@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Optional, Tuple
 
+import dds_logging
 from dds_qos import partitions
 from dds_topics import (
     ACKNACK,
@@ -180,10 +181,13 @@ class TopicListener(TopicDiscovery):
         for sequence in range(first_pending, last + 1):
             body = struct.pack("<HH", 0, 16) + endpoints + encode_sequence(sequence)
             data = submessage(DATA, body + self.subscriptions[sequence - 1], 0x05)
+            dds_logging.log(3, "TX SEDP subscription DATA to %s:%d sequence=%d",
+                            *destination, sequence)
             self.sock.sendto(header + timestamp + data, destination)
         self.heartbeat_count = (self.heartbeat_count + 1) & 0xFFFFFFFF
         body = endpoints + encode_sequence(1) + encode_sequence(last)
         body += struct.pack("<I", self.heartbeat_count)
+        dds_logging.log(3, "TX SEDP HEARTBEAT to %s:%d last=%d", *destination, last)
         self.sock.sendto(header + submessage(HEARTBEAT, body), destination)
 
     def sample_received(self, prefix, writer, sequence, payload):
@@ -207,11 +211,20 @@ class TopicListener(TopicDiscovery):
         type_name = read_string(params.get(PID_TYPE_NAME, b""), order)
         guid = params.get(PID_ENDPOINT_GUID, b"")
         if topic != self.topic or not type_name or len(guid) != 16 or guid[:12] != prefix:
+            dds_logging.log(2, "Skipped writer %s: unexpected topic %r or invalid discovery data",
+                            guid.hex(), topic)
             return
+        dds_logging.log(1, "Discovered writer %s at %s for %r",
+                        guid.hex(), self.peers[prefix][0], topic)
         if self.type_name is not None and type_name != self.type_name:
+            dds_logging.log(2, "Skipped writer %s: type %r does not match %r",
+                            guid.hex(), type_name, self.type_name)
             return
         reader_kind = READER_FOR_WRITER_KIND.get(guid[-1])
-        if reader_kind is None or sequence <= self.publication_sequences.get(guid, 0):
+        if reader_kind is None:
+            dds_logging.log(2, "Skipped writer %s: unsupported writer kind", guid.hex())
+            return
+        if sequence <= self.publication_sequences.get(guid, 0):
             return
         self.publication_sequences[guid] = sequence
         if self.configure_reader(prefix, guid, type_name, reader_kind, params, order):
@@ -223,22 +236,36 @@ class TopicListener(TopicDiscovery):
         offered, = struct.unpack_from(order + "i", params.get(
             PID_RELIABILITY, struct.pack(order + "i", 2),
         ))
+        dds_logging.log(2, "Writer %s reliability=%s (%s), override=%r",
+                        guid.hex(), {1: "best effort", 2: "reliable"}.get(offered, offered),
+                        "advertised" if PID_RELIABILITY in params else "DDS default",
+                        self.reliable)
         if offered not in (1, 2) or (self.reliable is True and offered != 2):
+            dds_logging.log(2, "Skipped writer %s: incompatible reliability", guid.hex())
             return False
         reliable = offered == 2 if self.reliable is None else self.reliable
         ownership, = struct.unpack_from(order + "i", params.get(PID_OWNERSHIP, bytes(4)))
         if ownership not in (0, 1):
+            dds_logging.log(2, "Skipped writer %s: unsupported ownership %d",
+                            guid.hex(), ownership)
             return False
 
         offered_names = partitions(params[PID_PARTITION], order) if PID_PARTITION in params else []
         offered_names = tuple(offered_names or [""])
+        dds_logging.log(2, "Writer %s partitions=%r (%s), override=%r; ownership=%s (%s)",
+                        guid.hex(), offered_names,
+                        "advertised" if PID_PARTITION in params else "DDS default",
+                        self.partition, "exclusive" if ownership else "shared",
+                        "advertised" if PID_OWNERSHIP in params else "DDS default")
         if self.partition is not None:
             names = (self.partition,)
             if not any(partitions_match(self.partition, name) for name in offered_names):
+                dds_logging.log(2, "Skipped writer %s: partition mismatch", guid.hex())
                 return False
         else:
             names = tuple(sorted({name for name in offered_names if not has_wildcards(name)}))
             if not names:
+                dds_logging.log(2, "Skipped writer %s: concrete partition required", guid.hex())
                 print(f"Writer {guid.hex()} advertises wildcard partitions "
                       f"{list(offered_names)!r}. Use --partition with a matching concrete name.",
                       file=sys.stderr, flush=True)
@@ -251,6 +278,9 @@ class TopicListener(TopicDiscovery):
         self.writers[guid] = RemoteWriter(reader_kind, offered == 2, ownership, offered_names,
                                           address, reported)
         self.type_name = type_name
+        dds_logging.log(1, "Selected QoS for writer %s: %s, %s ownership, partitions=%r",
+                        guid.hex(), "reliable" if reliable else "best effort",
+                        "exclusive" if ownership else "shared", names)
         profile = reader_kind, reliable, ownership, names
         if profile not in self.readers:
             entity_id = (len(self.readers) + 1).to_bytes(3, "big") + bytes((reader_kind,))
@@ -304,6 +334,8 @@ class TopicListener(TopicDiscovery):
         last = len(self.subscriptions)
         if not 1 <= base <= last + 1 or count > 256 or len(body) < 24 + 4 * ((count + 31) // 32):
             return
+        dds_logging.log(3, "RX SEDP ACKNACK from %s base=%d bitmap_bits=%d",
+                        prefix.hex(), base, count)
         self.subscription_peers[prefix] = base
 
 
@@ -322,7 +354,9 @@ def main():
                              help="request best-effort delivery")
     parser.set_defaults(reliable=None)
     parser.add_argument("--partition", help="override the partition advertised by writers")
+    dds_logging.add_argument(parser)
     args = parser.parse_args()
+    dds_logging.configure(args.verbose)
     if not 0 <= args.domain <= MAX_DOMAIN:
         parser.error(f"domain must be between 0 and {MAX_DOMAIN}")
     if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):

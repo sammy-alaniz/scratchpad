@@ -11,6 +11,7 @@ import struct
 import sys
 import time
 
+import dds_logging
 from dds_discover import (
     DATA,
     DOMAIN_GAIN,
@@ -256,6 +257,7 @@ class TopicDiscovery:
         )
 
     def announce(self, group):
+        dds_logging.log(3, "TX participant announcement to %s:%d", *group)
         self.sock.sendto(self.announcement(), group)
 
     def participant(self, prefix, body, flags, order, source):
@@ -280,6 +282,8 @@ class TopicDiscovery:
         new_peer = prefix not in self.peers
         self.peers[prefix] = address
         if new_peer:
+            dds_logging.log(1, "Discovered participant %s at %s:%d", prefix.hex(), *address)
+            dds_logging.log(3, "TX participant announcement to %s:%d", *address)
             self.sock.sendto(self.announcement(), address)
         return params, order
 
@@ -293,7 +297,10 @@ class TopicDiscovery:
         topic = read_string(params.get(PID_TOPIC_NAME, b""), order)
         type_name = read_string(params.get(PID_TYPE_NAME, b""), order)
         if topic:
-            self.topics.setdefault((topic, type_name), set()).add(SEDP_WRITERS[writer])
+            role = SEDP_WRITERS[writer]
+            self.topics.setdefault((topic, type_name), set()).add(role)
+            dds_logging.log(2, "Participant %s advertised %s %r with type %r",
+                            prefix.hex(), role, topic, type_name)
 
     def readers_for(self, prefix, writer, reader):
         local_reader = writer[:3] + b"\xc7"
@@ -326,6 +333,9 @@ class TopicDiscovery:
 
     def endpoint_change(self, prefix, writer, local_reader, kind, body, flags, order,
                         sequence):
+        dds_logging.log(3, "%s writer=%s:%s reader=%s sequence=%d",
+                        dds_logging.SUBMESSAGE_NAMES[kind], prefix.hex(), writer.hex(),
+                        local_reader.hex(), sequence)
         state = self.states.setdefault((prefix, writer, local_reader), WriterState())
         if kind == HEARTBEAT:
             destination = self.ack_destination(prefix, writer, local_reader)
@@ -339,6 +349,8 @@ class TopicDiscovery:
                 info = submessage(INFO_DST, prefix)
                 body = local_reader + writer + ack
                 flags = 0x01 if missing else 0x03
+                dds_logging.log(3, "TX ACKNACK to %s:%d base=%d missing=%s",
+                                *destination, state.base, missing)
                 self.sock.sendto(self.header + info + submessage(ACKNACK, body, flags),
                                  destination)
         elif kind == GAP:
@@ -347,6 +359,7 @@ class TopicDiscovery:
                 return
             count, = struct.unpack_from(order + "I", body, 24)
             gaps = list(bitmap_sequences(body, 28, count, base, order))
+            dds_logging.log(3, "GAP start=%d bitmap_base=%d extra=%s", sequence, base, gaps)
             state.mark(sequence, base - 1)
             for number in gaps:
                 state.mark(number, number)
@@ -356,17 +369,23 @@ class TopicDiscovery:
                 self.record(prefix, state, sequence, payload, disposed or not flags & 0x04,
                             writer, local_reader)
             else:
+                if len(body) >= 32 and dds_logging.verbosity >= 3:
+                    first, count = struct.unpack_from(order + "IH", body, 20)
+                    dds_logging.log(3, "DATA_FRAG sequence=%d first=%d count=%d",
+                                    sequence, first, count)
                 sample = state.fragment(sequence, body, flags, order)
                 if sample is not None:
                     payload, skip = sample
                     self.record(prefix, state, sequence, payload, skip, writer, local_reader)
 
     def receive(self, packet, source):
+        dds_logging.log(3, "RX UDP %s:%d (%d bytes)", *source, len(packet))
         prefix = packet[8:20]
         if len(prefix) != 12 or prefix == self.prefix:
             return
         destination = ZERO_PREFIX
         for kind, flags, order, body in submessages(packet):
+            dds_logging.trace_submessage(kind, flags, len(body))
             if kind == INFO_DST and len(body) == 12:
                 destination = body
             if destination not in (ZERO_PREFIX, self.prefix):
@@ -377,6 +396,7 @@ class TopicDiscovery:
                 elif prefix in self.peers and source[0] == self.peers[prefix][0]:
                     self.endpoint(prefix, kind, body, flags, order)
             except (ValueError, struct.error):
+                dds_logging.log(3, "Ignored malformed RTPS submessage 0x%02x", kind)
                 continue
 
 
@@ -401,6 +421,8 @@ def run_discovery(domain, interface, seconds, create_discovery):
         selector.register(multicast, selectors.EVENT_READ)
         selector.register(unicast, selectors.EVENT_READ)
 
+        dds_logging.log(1, "Domain %d local UDP %s:%d, discovery group %s:%d",
+                        domain, *unicast.getsockname(), *group)
         discovery = create_discovery(unicast, domain)
         next_send = time.monotonic()
         deadline = math.inf if seconds is None else next_send + seconds
@@ -430,7 +452,9 @@ def main():
     parser.add_argument("--interface", type=ipaddress.IPv4Address,
                         help="local IPv4 address on the DDS network")
     parser.add_argument("--seconds", type=float, default=15, help="scan time (default: 15)")
+    dds_logging.add_argument(parser)
     args = parser.parse_args()
+    dds_logging.configure(args.verbose)
     if not 0 <= args.domain <= MAX_DOMAIN:
         parser.error(f"domain must be between 0 and {MAX_DOMAIN}")
     if not math.isfinite(args.seconds) or args.seconds <= 0:

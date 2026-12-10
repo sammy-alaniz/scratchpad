@@ -12,6 +12,8 @@ import sys
 import time
 from contextlib import ExitStack
 
+import dds_logging
+
 
 MULTICAST_GROUP = "239.255.0.1"
 PORT_BASE = 7400
@@ -97,6 +99,7 @@ def announcements(packet):
         if end > len(packet):
             break
 
+        dds_logging.trace_submessage(kind, flags, end - start)
         if kind == DATA:
             try:
                 result = read_announcement(packet, start, end, flags, byte_order)
@@ -138,6 +141,8 @@ def listen(first_domain, last_domain, interface, seconds):
                       file=sys.stderr)
             else:
                 stack.callback(sock.close)
+                dds_logging.log(1, "Joined %s:%d for domain %d on %s",
+                                MULTICAST_GROUP, port, domain, interface)
 
         count = last_domain - first_domain + 1 - skipped
         if not count:
@@ -149,7 +154,9 @@ def listen(first_domain, last_domain, interface, seconds):
         while time.monotonic() < deadline:
             remaining = max(0, deadline - time.monotonic())
             for key, _ in selector.select(min(remaining, 1)):
-                packet, (source_ip, _) = key.fileobj.recvfrom(65535)
+                packet, (source_ip, source_port) = key.fileobj.recvfrom(65535)
+                dds_logging.log(3, "RX UDP %s:%d on domain port %d (%d bytes)",
+                                source_ip, source_port, key.fileobj.getsockname()[1], len(packet))
                 for guid, advertised_domain in announcements(packet):
                     # Use the default multicast port when the optional field is absent.
                     domain = key.data
@@ -160,6 +167,8 @@ def listen(first_domain, last_domain, interface, seconds):
                     if (domain, guid) in seen:
                         continue
                     seen.add((domain, guid))
+                    dds_logging.log(2, "Participant %s at %s: domain %d from %s",
+                                    guid.hex(), source_ip, domain, source)
                     print(f"{domain}\t{source_ip}\t{guid.hex()}\t{source}", flush=True)
 
     print(f"Found {len(seen)} unique DDS participants.", file=sys.stderr)
@@ -174,7 +183,9 @@ def main():
                         help="local IPv4 address to listen on (default: OS selection)")
     parser.add_argument("--seconds", type=float, default=35,
                         help="discovery time in seconds (default: 35)")
+    dds_logging.add_argument(parser)
     args = parser.parse_args()
+    dds_logging.configure(args.verbose)
     if not 0 <= args.first_domain <= args.last_domain <= MAX_DOMAIN:
         parser.error(f"domain range must be within 0 through {MAX_DOMAIN}")
     if not math.isfinite(args.seconds) or args.seconds <= 0:
