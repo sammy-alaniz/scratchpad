@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Subscribe to one DDS topic and print serialized RTPS samples as hexadecimal."""
+"""Subscribe to a DDS topic using advertised writer QoS and print raw samples as hex."""
 
 import argparse
 import ipaddress
@@ -7,7 +7,11 @@ import math
 import socket
 import struct
 import sys
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from typing import Optional, Tuple
 
+from dds_qos import partitions
 from dds_topics import (
     ACKNACK,
     DATA,
@@ -17,8 +21,9 @@ from dds_topics import (
     PID_SENTINEL,
     PID_TOPIC_NAME,
     PID_TYPE_NAME,
+    UNKNOWN_READER,
     TopicDiscovery,
-    bitmap_sequences,
+    WriterState,
     encode_sequence,
     parameter,
     parameter_list,
@@ -37,6 +42,7 @@ SUBSCRIPTIONS_ANNOUNCER = 1 << 4
 SUBSCRIPTIONS_DETECTOR = 1 << 5
 
 PID_RELIABILITY = 0x001A
+PID_OWNERSHIP = 0x001F
 PID_PARTITION = 0x0029
 PID_UNICAST_LOCATOR = 0x002F
 PID_DEFAULT_UNICAST_LOCATOR = 0x0031
@@ -45,6 +51,37 @@ PID_ENDPOINT_GUID = 0x005A
 PID_DATA_REPRESENTATION = 0x0073
 PID_TYPE_INFORMATION = 0x0075
 READER_FOR_WRITER_KIND = {0x02: 0x07, 0x03: 0x04}
+
+
+@dataclass(frozen=True)
+class LocalReader:
+    entity_id: bytes
+    reliable: bool
+    ownership: int
+    type_information: bytes
+    partitions: tuple
+
+
+@dataclass
+class RemoteWriter:
+    reader_kind: int
+    reliable: bool
+    ownership: int
+    partitions: tuple
+    address: Optional[Tuple[str, int]]
+    reported: WriterState
+
+
+def has_wildcards(name):
+    return any(character in name for character in "*?[\\")
+
+
+def partitions_match(left, right):
+    if not has_wildcards(left):
+        return fnmatchcase(left, right)
+    if not has_wildcards(right):
+        return fnmatchcase(right, left)
+    return False
 
 
 def encode_string(value):
@@ -71,19 +108,20 @@ class TopicListener(TopicDiscovery):
         self.type_name = type_name
         self.reliable = reliable
         self.partition = partition
-        self.reader = None
-        self.subscription = None
-        self.subscription_peers = set()
-        self.acknowledged = set()
+        self.readers = {}
+        self.readers_by_id = {}
+        self.subscriptions = []
+        self.subscription_peers = {}
         self.user_addresses = {}
         self.writers = {}
+        self.publication_sequences = {}
         self.heartbeat_count = 0
         self.samples = 0
 
     def announce(self, group):
         super().announce(group)
-        for prefix in self.subscription_peers - self.acknowledged:
-            self.send_subscription(prefix)
+        for prefix in self.subscription_peers:
+            self.send_subscriptions(prefix)
 
     def participant(self, prefix, body, flags, order, source):
         result = super().participant(prefix, body, flags, order, source)
@@ -96,57 +134,74 @@ class TopicListener(TopicDiscovery):
         if len(endpoints) == 4:
             mask, = struct.unpack(order + "I", endpoints)
             if mask & SUBSCRIPTIONS_DETECTOR and prefix not in self.subscription_peers:
-                self.subscription_peers.add(prefix)
-                self.send_subscription(prefix)
+                self.subscription_peers[prefix] = 1
+                self.send_subscriptions(prefix)
 
-    def create_subscription(self, reader_kind, type_information):
-        self.reader = bytes((0, 0, 1, reader_kind))
+    def announce_reader(self, reader):
         ip, port = self.sock.getsockname()
         locator = struct.pack("<iI", 1, port) + bytes(12) + socket.inet_aton(ip)
-        reliability = 2 if self.reliable else 1
+        reliability = 2 if reader.reliable else 1
         fields = [
-            parameter(PID_ENDPOINT_GUID, self.prefix + self.reader),
+            parameter(PID_ENDPOINT_GUID, self.prefix + reader.entity_id),
             parameter(PID_TOPIC_NAME, encode_string(self.topic)),
             parameter(PID_TYPE_NAME, encode_string(self.type_name)),
             parameter(PID_UNICAST_LOCATOR, locator),
             parameter(PID_RELIABILITY, struct.pack("<iII", reliability, 0, 0)),
+            parameter(PID_OWNERSHIP, struct.pack("<i", reader.ownership)),
             parameter(PID_DATA_REPRESENTATION, struct.pack("<Ihh", 2, 0, 2)),
         ]
-        if self.partition:
-            fields.append(parameter(PID_PARTITION, struct.pack("<I", 1)
-                                    + encode_string(self.partition)))
-        if type_information:
-            fields.append(parameter(PID_TYPE_INFORMATION, type_information))
-        self.subscription = b"\x00\x03\x00\x00" + b"".join(fields)
-        self.subscription += parameter(PID_SENTINEL, b"")
+        names = reader.partitions
+        if names != ("",):
+            value = bytearray(struct.pack("<I", len(names)))
+            for name in names:
+                encoded = encode_string(name)
+                value.extend(encoded + bytes(-len(encoded) % 4))
+            fields.append(parameter(PID_PARTITION, value))
+        if reader.type_information:
+            fields.append(parameter(PID_TYPE_INFORMATION, reader.type_information))
+        payload = b"\x00\x03\x00\x00" + b"".join(fields) + parameter(PID_SENTINEL, b"")
+        self.subscriptions.append(payload)
 
         for prefix in self.subscription_peers:
-            self.send_subscription(prefix)
-        print(f"Discovered {self.topic} ({self.type_name}). Listening for samples.",
-              file=sys.stderr, flush=True)
+            self.send_subscriptions(prefix)
+        mode = "reliable" if reader.reliable else "best effort"
+        print(f"Listening on {self.topic} ({self.type_name}) with {mode} QoS "
+              f"and partitions {list(names)!r}.", file=sys.stderr, flush=True)
 
-    def send_subscription(self, prefix):
-        if self.subscription is None:
+    def send_subscriptions(self, prefix):
+        first_pending = self.subscription_peers[prefix]
+        last = len(self.subscriptions)
+        if first_pending > last:
             return
-        target = submessage(INFO_DST, prefix)
+        header = self.header + submessage(INFO_DST, prefix)
         endpoints = SUBSCRIPTIONS_READER + SUBSCRIPTIONS_WRITER
-        body = struct.pack("<HH", 0, 16) + endpoints + encode_sequence(1)
-        data = submessage(DATA, body + self.subscription, 0x05)
+        destination = self.peers[prefix]
+        timestamp = time_stamp()
+        for sequence in range(first_pending, last + 1):
+            body = struct.pack("<HH", 0, 16) + endpoints + encode_sequence(sequence)
+            data = submessage(DATA, body + self.subscriptions[sequence - 1], 0x05)
+            self.sock.sendto(header + timestamp + data, destination)
         self.heartbeat_count = (self.heartbeat_count + 1) & 0xFFFFFFFF
-        body = endpoints + encode_sequence(1) * 2 + struct.pack("<I", self.heartbeat_count)
-        heartbeat = submessage(HEARTBEAT, body)
-        packet = self.header + target + time_stamp() + data + heartbeat
-        self.sock.sendto(packet, self.peers[prefix])
+        body = endpoints + encode_sequence(1) + encode_sequence(last)
+        body += struct.pack("<I", self.heartbeat_count)
+        self.sock.sendto(header + submessage(HEARTBEAT, body), destination)
 
     def sample_received(self, prefix, writer, sequence, payload):
         if writer == PUBLICATIONS_WRITER:
-            self.publication(prefix, payload)
+            self.publication(prefix, sequence, payload)
             return
+        remote = self.writers[prefix + writer]
+        reported = remote.reported
+        if reported.has(sequence):
+            return
+        if self.reliable is False or not remote.reliable:
+            reported.mark(reported.base, sequence - 1)
+        reported.mark(sequence, sequence)
         self.samples += 1
         guid = (prefix + writer).hex()
         print(f"{sequence}\t{guid}\t{len(payload)}\t{payload.hex()}", flush=True)
 
-    def publication(self, prefix, payload):
+    def publication(self, prefix, sequence, payload):
         params, order = parameter_list(payload)
         topic = read_string(params.get(PID_TOPIC_NAME, b""), order)
         type_name = read_string(params.get(PID_TYPE_NAME, b""), order)
@@ -156,34 +211,85 @@ class TopicListener(TopicDiscovery):
         if self.type_name is not None and type_name != self.type_name:
             return
         reader_kind = READER_FOR_WRITER_KIND.get(guid[-1])
-        if reader_kind is None or (self.reader is not None and self.reader[-1] != reader_kind):
+        if reader_kind is None or sequence <= self.publication_sequences.get(guid, 0):
             return
+        self.publication_sequences[guid] = sequence
+        if self.configure_reader(prefix, guid, type_name, reader_kind, params, order):
+            return
+        self.writers.pop(guid, None)
+
+    def configure_reader(self, prefix, guid, type_name, reader_kind, params, order):
+        # DDS writers default to reliable delivery and shared ownership.
+        offered, = struct.unpack_from(order + "i", params.get(
+            PID_RELIABILITY, struct.pack(order + "i", 2),
+        ))
+        if offered not in (1, 2) or (self.reliable is True and offered != 2):
+            return False
+        reliable = offered == 2 if self.reliable is None else self.reliable
+        ownership, = struct.unpack_from(order + "i", params.get(PID_OWNERSHIP, bytes(4)))
+        if ownership not in (0, 1):
+            return False
+
+        offered_names = partitions(params[PID_PARTITION], order) if PID_PARTITION in params else []
+        offered_names = tuple(offered_names or [""])
+        if self.partition is not None:
+            names = (self.partition,)
+            if not any(partitions_match(self.partition, name) for name in offered_names):
+                return False
+        else:
+            names = tuple(sorted({name for name in offered_names if not has_wildcards(name)}))
+            if not names:
+                print(f"Writer {guid.hex()} advertises wildcard partitions "
+                      f"{list(offered_names)!r}. Use --partition with a matching concrete name.",
+                      file=sys.stderr, flush=True)
+                return False
+
         locator = params.get(PID_UNICAST_LOCATOR, b"")
-        self.writers[guid] = unicast_locator(locator, order, self.peers[prefix][0])
-        if self.reader is None:
-            self.type_name = type_name
-            type_information = params.get(PID_TYPE_INFORMATION) if order == "<" else None
-            self.create_subscription(reader_kind, type_information)
+        address = unicast_locator(locator, order, self.peers[prefix][0])
+        previous = self.writers.get(guid)
+        reported = previous.reported if previous is not None else WriterState()
+        self.writers[guid] = RemoteWriter(reader_kind, offered == 2, ownership, offered_names,
+                                          address, reported)
+        self.type_name = type_name
+        profile = reader_kind, reliable, ownership, names
+        if profile not in self.readers:
+            entity_id = (len(self.readers) + 1).to_bytes(3, "big") + bytes((reader_kind,))
+            type_information = params.get(PID_TYPE_INFORMATION, b"") if order == "<" else b""
+            reader = LocalReader(entity_id, reliable, ownership, type_information, names)
+            self.readers[profile] = reader
+            self.readers_by_id[entity_id] = reader
+            self.announce_reader(reader)
+        return True
 
-    def reader_for(self, prefix, writer):
+    def readers_for(self, prefix, writer, reader):
         if writer == PUBLICATIONS_WRITER:
-            return super().reader_for(prefix, writer)
-        if prefix + writer in self.writers:
-            return self.reader
+            return super().readers_for(prefix, writer, reader)
+        matched = self.writers.get(prefix + writer)
+        if matched is None:
+            return ()
+        if reader != UNKNOWN_READER:
+            return (reader,) if reader in self.readers_by_id else ()
+        return tuple(
+            local.entity_id for local in self.readers_by_id.values()
+            if local.entity_id[-1] == matched.reader_kind
+            and local.ownership == matched.ownership
+            and (not local.reliable or matched.reliable)
+            and any(partitions_match(left, right)
+                    for left in local.partitions for right in matched.partitions)
+        )
+
+    def ack_destination(self, prefix, writer, local_reader):
+        if writer == PUBLICATIONS_WRITER:
+            return super().ack_destination(prefix, writer, local_reader)
+        if self.readers_by_id[local_reader].reliable:
+            return self.writers[prefix + writer].address or self.user_addresses.get(prefix)
         return None
 
-    def ack_destination(self, prefix, writer):
-        if writer == PUBLICATIONS_WRITER:
-            return super().ack_destination(prefix, writer)
-        if self.reliable:
-            return self.writers[prefix + writer] or self.user_addresses.get(prefix)
-        return None
-
-    def record(self, prefix, state, sequence, payload, skip, writer):
-        if writer != PUBLICATIONS_WRITER and not self.reliable:
+    def record(self, prefix, state, sequence, payload, skip, writer, local_reader):
+        if writer != PUBLICATIONS_WRITER and not self.readers_by_id[local_reader].reliable:
             # A best-effort reader advances past samples that were lost.
             state.mark(state.base, sequence - 1)
-        super().record(prefix, state, sequence, payload, skip, writer)
+        super().record(prefix, state, sequence, payload, skip, writer, local_reader)
 
     def endpoint(self, prefix, kind, body, flags, order):
         if kind != ACKNACK:
@@ -195,12 +301,10 @@ class TopicListener(TopicDiscovery):
             return
         base = sequence_number(body, 8, order)
         count, = struct.unpack_from(order + "I", body, 16)
-        if not 1 <= base <= 2 or count > 256 or len(body) < 24 + 4 * ((count + 31) // 32):
+        last = len(self.subscriptions)
+        if not 1 <= base <= last + 1 or count > 256 or len(body) < 24 + 4 * ((count + 31) // 32):
             return
-        if base > 1:
-            self.acknowledged.add(prefix)
-        elif 1 in bitmap_sequences(body, 20, count, base, order):
-            self.acknowledged.discard(prefix)
+        self.subscription_peers[prefix] = base
 
 
 def main():
@@ -211,8 +315,13 @@ def main():
     parser.add_argument("--interface", type=ipaddress.IPv4Address,
                         help="local IPv4 address on the DDS network")
     parser.add_argument("--seconds", type=float, help="stop after this many seconds")
-    parser.add_argument("--reliable", action="store_true", help="request reliable delivery")
-    parser.add_argument("--partition", help="DDS partition (default: the empty partition)")
+    reliability = parser.add_mutually_exclusive_group()
+    reliability.add_argument("--reliable", dest="reliable", action="store_true",
+                             help="require reliable delivery")
+    reliability.add_argument("--best-effort", dest="reliable", action="store_false",
+                             help="request best-effort delivery")
+    parser.set_defaults(reliable=None)
+    parser.add_argument("--partition", help="override the partition advertised by writers")
     args = parser.parse_args()
     if not 0 <= args.domain <= MAX_DOMAIN:
         parser.error(f"domain must be between 0 and {MAX_DOMAIN}")

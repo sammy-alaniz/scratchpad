@@ -283,7 +283,7 @@ class TopicDiscovery:
             self.sock.sendto(self.announcement(), address)
         return params, order
 
-    def record(self, prefix, state, sequence, payload, skip, writer):
+    def record(self, prefix, state, sequence, payload, skip, writer, local_reader):
         state.mark(sequence, sequence)
         if payload and not skip:
             self.sample_received(prefix, writer, sequence, payload)
@@ -295,12 +295,13 @@ class TopicDiscovery:
         if topic:
             self.topics.setdefault((topic, type_name), set()).add(SEDP_WRITERS[writer])
 
-    def reader_for(self, prefix, writer):
-        if writer in SEDP_WRITERS:
-            return writer[:3] + b"\xc7"
-        return None
+    def readers_for(self, prefix, writer, reader):
+        local_reader = writer[:3] + b"\xc7"
+        if writer in SEDP_WRITERS and reader in (UNKNOWN_READER, local_reader):
+            return (local_reader,)
+        return ()
 
-    def ack_destination(self, prefix, writer):
+    def ack_destination(self, prefix, writer, local_reader):
         return self.peers[prefix]
 
     def endpoint(self, prefix, kind, body, flags, order):
@@ -316,15 +317,18 @@ class TopicDiscovery:
             sequence = sequence_number(body, 8, order)
         else:
             return
-        local_reader = self.reader_for(prefix, writer)
-        if local_reader is None or reader not in (UNKNOWN_READER, local_reader):
-            return
         if sequence <= 0:
             return
-        state = self.states.setdefault((prefix, writer), WriterState())
 
+        for local_reader in self.readers_for(prefix, writer, reader):
+            self.endpoint_change(prefix, writer, local_reader, kind, body, flags, order,
+                                 sequence)
+
+    def endpoint_change(self, prefix, writer, local_reader, kind, body, flags, order,
+                        sequence):
+        state = self.states.setdefault((prefix, writer, local_reader), WriterState())
         if kind == HEARTBEAT:
-            destination = self.ack_destination(prefix, writer)
+            destination = self.ack_destination(prefix, writer, local_reader)
             if destination is None:
                 return
             last = sequence_number(body, 16, order)
@@ -350,12 +354,12 @@ class TopicDiscovery:
             if kind == DATA:
                 payload, disposed = data_payload(body, flags, order, 20)
                 self.record(prefix, state, sequence, payload, disposed or not flags & 0x04,
-                            writer)
+                            writer, local_reader)
             else:
                 sample = state.fragment(sequence, body, flags, order)
                 if sample is not None:
                     payload, skip = sample
-                    self.record(prefix, state, sequence, payload, skip, writer)
+                    self.record(prefix, state, sequence, payload, skip, writer, local_reader)
 
     def receive(self, packet, source):
         prefix = packet[8:20]
