@@ -164,6 +164,14 @@ class ApiTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("descendant still running")
 
+    def test_first_connection_policy(self):
+        client = z.Client("options", accept_new_host_keys=True)
+        self.assertIn("StrictHostKeyChecking=accept-new", json.loads(client.run(["true"]).stdout))
+        result = self.cli("run", "--accept-new-host-keys", "options", "--", "true")
+        self.assertIn("StrictHostKeyChecking=accept-new", json.loads(result.stdout))
+        with self.assertRaises(z.ConfigError):
+            z.Client("options", accept_new_host_keys="false")
+
     def test_key_options(self):
         argv = json.loads(z.Client("options").run(["true"]).stdout)
         self.assertIn("BatchMode=yes", argv)

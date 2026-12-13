@@ -189,8 +189,9 @@ def _arg_command(command, cwd, env):
 
 def _arg_ssh(client, executable, remote):
     password_mode = client._password is not None
+    host_key_policy = "accept-new" if client.accept_new_host_keys else "yes"
     options = [
-        "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "CheckHostIP=no",
+        "StrictHostKeyChecking=" + host_key_policy, "UpdateHostKeys=no", "CheckHostIP=no",
         "VerifyHostKeyDNS=no", "NoHostAuthenticationForLocalhost=no",
         "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "Tunnel=no",
         "ControlMaster=no", "ControlPath=none", "ControlPersist=no",
@@ -655,7 +656,11 @@ class Client:
     connect_timeout: int = 10
     output_limit: int = 10 * 1024 * 1024
 
+    accept_new_host_keys: bool = False
+
     def __post_init__(self, password):
+        if not isinstance(self.accept_new_host_keys, bool):
+            raise ConfigError("accept_new_host_keys must be a boolean")
         _arg_destination(self.host, self.username, self.port)
         _arg_number(self.connect_timeout, "connect_timeout", integer=True)
         _arg_number(self.output_limit, "output_limit", integer=True)
@@ -782,6 +787,8 @@ def _cli_parser():
     common.add_argument("-i", "--identity-file")
     common.add_argument("-F", "--config-file")
     common.add_argument("--known-hosts-file")
+    common.add_argument("--accept-new-host-keys", action="store_true",
+                        help="trust and save a host key on first connection")
     common.add_argument("--ask-password", action="store_true")
     common.add_argument("--connect-timeout", type=int, default=10)
     common.add_argument("--timeout", type=float, default=60)
@@ -809,7 +816,7 @@ def _cli_execute(args, remote):
         args.host, username=args.username, port=args.port, identity_file=args.identity_file,
         config_file=args.config_file, known_hosts_file=args.known_hosts_file,
         password=_cli_prompt() if args.ask_password else None,
-        connect_timeout=args.connect_timeout,
+        connect_timeout=args.connect_timeout, accept_new_host_keys=args.accept_new_host_keys,
     )
     if args.action in ("put", "get"):
         transfer = getattr(client, args.action)

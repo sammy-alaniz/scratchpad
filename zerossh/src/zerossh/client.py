@@ -27,7 +27,11 @@ class Client:
     connect_timeout: int = 10
     output_limit: int = 10 * 1024 * 1024
 
+    accept_new_host_keys: bool = False
+
     def __post_init__(self, password):
+        if not isinstance(self.accept_new_host_keys, bool):
+            raise ConfigError("accept_new_host_keys must be a boolean")
         _arg_destination(self.host, self.username, self.port)
         _arg_number(self.connect_timeout, "connect_timeout", integer=True)
         _arg_number(self.output_limit, "output_limit", integer=True)

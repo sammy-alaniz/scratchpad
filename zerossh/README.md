@@ -55,7 +55,11 @@ and agent defaults. Set `config_file` to select a different configuration.
 An explicit identity enables `IdentitiesOnly`. A dedicated known-hosts file
 replaces the default user and system key lists for this connection.
 
-Both modes require a verified host key. ZeroSSH disables automatic key updates,
+By default, both modes require a verified host key. Set `accept_new_host_keys=True`
+on the client or pass `--accept-new-host-keys` on the CLI to trust the first key
+OpenSSH receives. Use a writable known-hosts file to retain it. Later connections
+reject a changed key. The first connection trusts the responding server without
+independent verification. ZeroSSH disables automatic key updates,
 terminal allocation, connection sharing, and forwarding. SSH configuration
 can run local programs. Use only trusted configuration files.
 
@@ -252,7 +256,7 @@ unverified. The test environment blocked Unix-domain sockets for the agent.
 SHA-256 of `dist/zerossh.py`
 
 ```text
-02403ac6939b6a11a685a348371bef37c7395c04a4a31a0191a38e553b47458f
+03d72b92a23538a078be075515d1f144ea398a99cc37e1421fd70538b23da76e
 ```
 
 ### Repeat the live tests

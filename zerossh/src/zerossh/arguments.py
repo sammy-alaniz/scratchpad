@@ -95,8 +95,9 @@ def _arg_command(command, cwd, env):
 
 def _arg_ssh(client, executable, remote):
     password_mode = client._password is not None
+    host_key_policy = "accept-new" if client.accept_new_host_keys else "yes"
     options = [
-        "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "CheckHostIP=no",
+        "StrictHostKeyChecking=" + host_key_policy, "UpdateHostKeys=no", "CheckHostIP=no",
         "VerifyHostKeyDNS=no", "NoHostAuthenticationForLocalhost=no",
         "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "Tunnel=no",
         "ControlMaster=no", "ControlPath=none", "ControlPersist=no",

@@ -30,6 +30,8 @@ def _cli_parser():
     common.add_argument("-i", "--identity-file")
     common.add_argument("-F", "--config-file")
     common.add_argument("--known-hosts-file")
+    common.add_argument("--accept-new-host-keys", action="store_true",
+                        help="trust and save a host key on first connection")
     common.add_argument("--ask-password", action="store_true")
     common.add_argument("--connect-timeout", type=int, default=10)
     common.add_argument("--timeout", type=float, default=60)
@@ -57,7 +59,7 @@ def _cli_execute(args, remote):
         args.host, username=args.username, port=args.port, identity_file=args.identity_file,
         config_file=args.config_file, known_hosts_file=args.known_hosts_file,
         password=_cli_prompt() if args.ask_password else None,
-        connect_timeout=args.connect_timeout,
+        connect_timeout=args.connect_timeout, accept_new_host_keys=args.accept_new_host_keys,
     )
     if args.action in ("put", "get"):
         transfer = getattr(client, args.action)
