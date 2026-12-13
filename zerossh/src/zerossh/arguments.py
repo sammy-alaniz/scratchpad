@@ -93,7 +93,7 @@ def _arg_command(command, cwd, env):
     return " && ".join(prefix)
 
 
-def _arg_ssh(client, executable, remote):
+def _arg_ssh(client, executable, remote, *, force_no_tty=False):
     password_mode = client._password is not None
     host_key_policy = "accept-new" if client.accept_new_host_keys else "yes"
     options = [
@@ -118,7 +118,10 @@ def _arg_ssh(client, executable, remote):
         # This option takes a list of paths in ssh_config syntax.
         path = client.known_hosts_file.replace("%", "%%")
         options.extend(['UserKnownHostsFile="' + path + '"', "GlobalKnownHostsFile=/dev/null"])
-    argv = [executable, "-T"]
+    tty_flag = "-tt" if client.request_tty and not force_no_tty else "-T"
+    if tty_flag == "-tt":
+        options.append("LogLevel=ERROR")
+    argv = [executable, tty_flag]
     for setting in options:
         argv.extend(["-o", setting])
     if client.config_file is not None:

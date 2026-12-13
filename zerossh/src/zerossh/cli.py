@@ -43,6 +43,8 @@ def _cli_parser():
     ):
         sub = actions.add_parser(name, parents=[common], help=description,
                                  description=description, allow_abbrev=False)
+        if name in ("run", "script"):
+            sub.add_argument("--tty", action="store_true", help="request a remote terminal")
         if name == "run":
             sub.add_argument("--shell", action="store_true", help="execute one shell string")
         elif name == "script":
@@ -56,7 +58,7 @@ def _cli_parser():
 
 def _cli_execute(args, remote):
     client = Client(
-        args.host, username=args.username, port=args.port, identity_file=args.identity_file,
+        args.host, request_tty=getattr(args, "tty", False), username=args.username, port=args.port, identity_file=args.identity_file,
         config_file=args.config_file, known_hosts_file=args.known_hosts_file,
         password=_cli_prompt() if args.ask_password else None,
         connect_timeout=args.connect_timeout, accept_new_host_keys=args.accept_new_host_keys,

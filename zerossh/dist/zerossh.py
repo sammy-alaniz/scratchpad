@@ -187,7 +187,7 @@ def _arg_command(command, cwd, env):
     return " && ".join(prefix)
 
 
-def _arg_ssh(client, executable, remote):
+def _arg_ssh(client, executable, remote, *, force_no_tty=False):
     password_mode = client._password is not None
     host_key_policy = "accept-new" if client.accept_new_host_keys else "yes"
     options = [
@@ -212,7 +212,10 @@ def _arg_ssh(client, executable, remote):
         # This option takes a list of paths in ssh_config syntax.
         path = client.known_hosts_file.replace("%", "%%")
         options.extend(['UserKnownHostsFile="' + path + '"', "GlobalKnownHostsFile=/dev/null"])
-    argv = [executable, "-T"]
+    tty_flag = "-tt" if client.request_tty and not force_no_tty else "-T"
+    if tty_flag == "-tt":
+        options.append("LogLevel=ERROR")
+    argv = [executable, tty_flag]
     for setting in options:
         argv.extend(["-o", setting])
     if client.config_file is not None:
@@ -351,7 +354,9 @@ def _auth_environment(client):
 import codecs
 import logging
 import os
+import secrets
 import selectors
+import shlex
 import shutil
 import signal
 import subprocess
@@ -387,19 +392,53 @@ def _process_stop(process):
     process.wait()
 
 
-def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
-    with selectors.DefaultSelector() as selector:
+class _ProcessMarker:
+    """Filter a readiness line even when it spans several pipe reads."""
+
+    def __init__(self, token):
+        self.endings = (token + b"\n", token + b"\r\n")
+        self.partial = b""
+        self.ready = False
+
+    def feed(self, block):
+        data = self.partial + block
+        for line in self.endings:
+            before, found, after = data.partition(line)
+            if found:
+                self.ready = True
+                self.partial = b""
+                return before + after
+        # Keep only bytes that can still be the start of the marker.
+        for size in range(min(len(data), len(self.endings[1]) - 1), 0, -1):
+            if self.endings[1].startswith(data[-size:]):
+                self.partial = data[-size:]
+                return data[:-size]
+        self.partial = b""
+        return data
+
+
+def _process_capture(process, data, buffers, limit, deadline, cancel, helper, marker, output):
+    # poll also supports regular files, pipes and terminals as input sources.
+    with selectors.PollSelector() as selector:
         for name in ("stdout", "stderr"):
             pipe = getattr(process, name)
             if pipe is not None:
                 selector.register(pipe, selectors.EVENT_READ, name)
-        if process.stdin is not None:
-            if data:
-                pending = memoryview(data)
-                os.set_blocking(process.stdin.fileno(), False)
+        file_input = process.stdin is not None and hasattr(data, "fileno")
+        pending = memoryview(data) if isinstance(data, bytes) else None
+
+        def start_input():
+            if file_input:
+                selector.register(data, selectors.EVENT_READ, "source")
+            elif pending:
                 selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
             else:
                 process.stdin.close()
+
+        if process.stdin is not None:
+            os.set_blocking(process.stdin.fileno(), False)
+            if marker is None:
+                start_input()
         if helper is not None:
             selector.register(helper.listener, selectors.EVENT_READ, "askpass")
         while True:
@@ -418,6 +457,14 @@ def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
                 if key.data == "askpass":
                     selector.unregister(pipe)
                     helper.deliver(process.pid)
+                elif key.data == "source":
+                    selector.unregister(pipe)
+                    block = os.read(key.fd, 65536)
+                    if block:
+                        pending = memoryview(block)
+                        selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+                    else:
+                        process.stdin.close()
                 elif key.data == "stdin":
                     try:
                         count = os.write(key.fd, pending[:65536])
@@ -426,18 +473,36 @@ def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
                         pending = None
                     if not pending:
                         selector.unregister(pipe)
-                        pipe.close()
+                        if file_input and pending is not None:
+                            selector.register(data, selectors.EVENT_READ, "source")
+                        else:
+                            pipe.close()
                 else:
                     block = os.read(key.fd, 65536)
-                    if not block:
+                    eof = not block
+                    if eof:
                         selector.unregister(pipe)
                         pipe.close()
+                    if key.data == "stdout" and marker is not None and not marker.ready:
+                        if eof:
+                            block = marker.partial
+                        else:
+                            block = marker.feed(block)
+                            if marker.ready:
+                                start_input()
+                    if not block:
+                        continue
+                    if key.data == "stdout" and output is not None:
+                        output.write(block)
+                        output.flush()
                         continue
                     buffer = buffers[key.data]
                     available = limit - len(buffer)
                     buffer.extend(block[:available])
                     if len(block) > available:
                         raise OutputLimitError(key.data + " exceeded the capture limit")
+        if marker is not None and not marker.ready and process.returncode == 0:
+            raise ProcessError("remote terminal did not confirm echo was disabled")
         if helper is not None:
             helper.verify(process.returncode)
 
@@ -445,7 +510,7 @@ def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
 def _process_run(client, command, *, input=None, cwd=None, env=None,
                  timeout=60, check=False, text=True, encoding="utf-8",
                  errors="strict", stdout=None, stderr=None, cancel=None,
-                 operation="run"):
+                 operation="run", force_no_tty=False):
     started = time.monotonic()
     _arg_timeout(timeout)
     deadline = None if timeout is None else started + timeout
@@ -479,7 +544,15 @@ def _process_run(client, command, *, input=None, cwd=None, env=None,
     executable = shutil.which("ssh")
     if executable is None:
         raise PrerequisiteError("OpenSSH ssh is missing from PATH")
-    argv = _arg_ssh(client, executable, remote)
+    tty = client.request_tty and not force_no_tty
+    marker = None
+    if tty and input is not None:
+        token = "zerossh-ready-" + secrets.token_hex(24)
+        marker = _ProcessMarker(token.encode("ascii"))
+        remote = ("stty -echo -echonl && printf '%s\\n' " + shlex.quote(token)
+                  + " && (\n" + remote + "\n)")
+        source = subprocess.PIPE
+    argv = _arg_ssh(client, executable, remote, force_no_tty=force_no_tty)
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     with ExitStack() as stack:
         child_env, helper = stack.enter_context(_auth_environment(client))
@@ -490,7 +563,7 @@ def _process_run(client, command, *, input=None, cwd=None, env=None,
         try:
             process = subprocess.Popen(
                 argv, env=child_env, stdin=source, shell=False, start_new_session=True,
-                stdout=subprocess.PIPE if stdout is None else stdout,
+                stdout=subprocess.PIPE if stdout is None or marker is not None else stdout,
                 stderr=subprocess.PIPE if stderr is None else stderr,
             )
         except (OSError, ValueError) as exc:
@@ -498,15 +571,19 @@ def _process_run(client, command, *, input=None, cwd=None, env=None,
         stack.enter_context(process)
 
         def snapshot():
+            captured = bytes(buffers["stdout"])
+            if tty:
+                captured = captured.replace(b"\r\n", b"\n")
             return CommandResult(
                 client.host, command, process.returncode,
-                bytes(buffers["stdout"]) if stdout is None else None,
+                captured if stdout is None else None,
                 bytes(buffers["stderr"]) if stderr is None else None,
                 time.monotonic() - started,
             )
 
         try:
-            _process_capture(process, input, buffers, client.output_limit, deadline, cancel, helper)
+            _process_capture(process, input, buffers, client.output_limit, deadline, cancel, helper,
+                             marker, stdout)
         except BaseException as exc:
             if process.returncode is None:
                 _process_stop(process)
@@ -588,7 +665,7 @@ def _transfer_put(client, local, remote, timeout, cancel):
             command += "expected=%d\n" % size + _transfer_writer
             try:
                 result = _process_run(client, command, input=source, timeout=timeout,
-                                      cancel=cancel, text=False, operation="put")
+                                      cancel=cancel, text=False, force_no_tty=True, operation="put")
             except ZeroSSHError as exc:
                 if exc.result is not None:
                     exc.outcome_unknown = True
@@ -618,7 +695,7 @@ def _transfer_get(client, remote, local, timeout, cancel):
         with tempfile.NamedTemporaryFile(dir=parent, prefix=".zerossh.", delete=False) as target:
             temporary = target.name
             result = _process_run(client, command, stdout=target, timeout=timeout,
-                                  cancel=cancel, text=False, operation="get")
+                                  cancel=cancel, text=False, force_no_tty=True, operation="get")
             if result.returncode:
                 raise TransferError("download failed", result)
             size = os.fstat(target.fileno()).st_size
@@ -644,7 +721,7 @@ from typing import Optional
 
 @dataclass(frozen=True, eq=False)
 class Client:
-    """Immutable connection settings. Each operation starts a new SSH session."""
+    """Immutable settings. Set request_tty for hosts whose sudo policy requires a terminal."""
 
     host: str
     username: Optional[str] = None
@@ -657,10 +734,13 @@ class Client:
     output_limit: int = 10 * 1024 * 1024
 
     accept_new_host_keys: bool = False
+    request_tty: bool = False
 
     def __post_init__(self, password):
         if not isinstance(self.accept_new_host_keys, bool):
             raise ConfigError("accept_new_host_keys must be a boolean")
+        if not isinstance(self.request_tty, bool):
+            raise ConfigError("request_tty must be a boolean")
         _arg_destination(self.host, self.username, self.port)
         _arg_number(self.connect_timeout, "connect_timeout", integer=True)
         _arg_number(self.output_limit, "output_limit", integer=True)
@@ -677,7 +757,7 @@ class Client:
     def run(self, command, *, input=None, cwd=None, env=None, timeout=60,
             check=False, text=True, encoding="utf-8", errors="strict",
             stdout=None, stderr=None, cancel=None):
-        """Run a sequence of literal arguments. Redirect streams to open binary files."""
+        """Run a sequence of literal arguments. TTY mode merges remote streams and normalizes captured CRLF."""
         return _process_run(
             self, _arg_sequence(command), input=input, cwd=cwd, env=env, timeout=timeout,
             check=check, text=text, encoding=encoding, errors=errors,
@@ -687,7 +767,7 @@ class Client:
     def run_shell(self, command, *, input=None, cwd=None, env=None, timeout=60,
                   check=False, text=True, encoding="utf-8", errors="strict",
                   stdout=None, stderr=None, cancel=None):
-        """Execute caller-supplied shell code on the remote host."""
+        """Execute shell code. TTY input waits for echo to be disabled before transmission."""
         return _process_run(
             self, _arg_string(command, "shell command"), input=input, cwd=cwd,
             env=env, timeout=timeout, check=check, text=text, encoding=encoding,
@@ -697,7 +777,7 @@ class Client:
     def run_script(self, path, args=(), *, interpreter=("/bin/sh", "-s", "--"),
                    cwd=None, env=None, timeout=60, check=False, text=True,
                    encoding="utf-8", errors="strict", stdout=None, stderr=None, cancel=None):
-        """Send local script bytes on stdin. Include stdin flags in the interpreter."""
+        """Send local script bytes on stdin. In TTY mode, interpreters waiting for EOF may time out."""
         command = _arg_sequence(interpreter) + _arg_sequence(args, optional=True)
         try:
             with open(_arg_path(path), "rb") as script:
@@ -800,6 +880,8 @@ def _cli_parser():
     ):
         sub = actions.add_parser(name, parents=[common], help=description,
                                  description=description, allow_abbrev=False)
+        if name in ("run", "script"):
+            sub.add_argument("--tty", action="store_true", help="request a remote terminal")
         if name == "run":
             sub.add_argument("--shell", action="store_true", help="execute one shell string")
         elif name == "script":
@@ -813,7 +895,7 @@ def _cli_parser():
 
 def _cli_execute(args, remote):
     client = Client(
-        args.host, username=args.username, port=args.port, identity_file=args.identity_file,
+        args.host, request_tty=getattr(args, "tty", False), username=args.username, port=args.port, identity_file=args.identity_file,
         config_file=args.config_file, known_hosts_file=args.known_hosts_file,
         password=_cli_prompt() if args.ask_password else None,
         connect_timeout=args.connect_timeout, accept_new_host_keys=args.accept_new_host_keys,

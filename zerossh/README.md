@@ -60,7 +60,7 @@ on the client or pass `--accept-new-host-keys` on the CLI to trust the first key
 OpenSSH receives. Use a writable known-hosts file to retain it. Later connections
 reject a changed key. The first connection trusts the responding server without
 independent verification. ZeroSSH disables automatic key updates,
-terminal allocation, connection sharing, and forwarding. SSH configuration
+connection sharing and forwarding. By default, commands run without a terminal. SSH configuration
 can run local programs. Use only trusted configuration files.
 
 ### Account passwords
@@ -139,6 +139,20 @@ directly to disk, use an open binary file. The redirected result field is `None`
 with open("report.bin", "wb") as output:
     result = client.run(["cat", "/srv/report.bin"], stdout=output, check=True)
 ```
+
+### Commands that need a terminal
+
+Set `request_tty=True` on the client, or pass `--tty` to the CLI's `run` or
+`script` command. This supports hosts such as Synology DSM where PAM can
+reject sudo without a terminal. Both remote output streams appear in stdout.
+Captured stdout converts CRLF to LF. Local SSH errors can still appear in stderr.
+
+When you supply input, ZeroSSH disables remote terminal echo with `stty` and
+waits for a unique readiness line before sending any bytes. It removes that
+line from output. This prevents the terminal from echoing passwords. A command
+can still print its own input. Commands and script interpreters that read until
+EOF can block in terminal mode. Use a timeout. Transfers always disable the
+terminal so binary data remains intact.
 
 ## Transfer one file
 
@@ -238,6 +252,11 @@ site packages disabled. See [examples](examples/) for runnable programs.
 
 ## Verification
 
+The TTY change passed three build tests and 21 shared tests on each form
+with CPython 3.12.16. A local pseudo-terminal test exercised password delivery
+through askpass and a separate sudo password on standard input. It used
+a test double for sudo. Live Synology DSM verification is pending.
+
 Tested on Debian 13.7, Linux 6.18.64 x86-64, with OpenSSH 10.0p2.
 Each CPython version (3.12.16 and 3.13.5) passed three build tests and
 18 shared tests on each form. Two clean builds matched the checked-in bytes.
@@ -256,7 +275,7 @@ unverified. The test environment blocked Unix-domain sockets for the agent.
 SHA-256 of `dist/zerossh.py`
 
 ```text
-03d72b92a23538a078be075515d1f144ea398a99cc37e1421fd70538b23da76e
+2e9648621df6380b051a04d3f1e19fe15b7fe439de920dce83c960c5631a09d8
 ```
 
 ### Repeat the live tests

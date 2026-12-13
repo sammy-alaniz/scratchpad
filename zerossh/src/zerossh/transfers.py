@@ -56,7 +56,7 @@ def _transfer_put(client, local, remote, timeout, cancel):
             command += "expected=%d\n" % size + _transfer_writer
             try:
                 result = _process_run(client, command, input=source, timeout=timeout,
-                                      cancel=cancel, text=False, operation="put")
+                                      cancel=cancel, text=False, force_no_tty=True, operation="put")
             except ZeroSSHError as exc:
                 if exc.result is not None:
                     exc.outcome_unknown = True
@@ -86,7 +86,7 @@ def _transfer_get(client, remote, local, timeout, cancel):
         with tempfile.NamedTemporaryFile(dir=parent, prefix=".zerossh.", delete=False) as target:
             temporary = target.name
             result = _process_run(client, command, stdout=target, timeout=timeout,
-                                  cancel=cancel, text=False, operation="get")
+                                  cancel=cancel, text=False, force_no_tty=True, operation="get")
             if result.returncode:
                 raise TransferError("download failed", result)
             size = os.fstat(target.fileno()).st_size

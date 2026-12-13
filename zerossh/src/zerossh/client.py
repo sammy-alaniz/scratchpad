@@ -15,7 +15,7 @@ from .transfers import _transfer_get, _transfer_put
 
 @dataclass(frozen=True, eq=False)
 class Client:
-    """Immutable connection settings. Each operation starts a new SSH session."""
+    """Immutable settings. Set request_tty for hosts whose sudo policy requires a terminal."""
 
     host: str
     username: Optional[str] = None
@@ -28,10 +28,13 @@ class Client:
     output_limit: int = 10 * 1024 * 1024
 
     accept_new_host_keys: bool = False
+    request_tty: bool = False
 
     def __post_init__(self, password):
         if not isinstance(self.accept_new_host_keys, bool):
             raise ConfigError("accept_new_host_keys must be a boolean")
+        if not isinstance(self.request_tty, bool):
+            raise ConfigError("request_tty must be a boolean")
         _arg_destination(self.host, self.username, self.port)
         _arg_number(self.connect_timeout, "connect_timeout", integer=True)
         _arg_number(self.output_limit, "output_limit", integer=True)
@@ -48,7 +51,7 @@ class Client:
     def run(self, command, *, input=None, cwd=None, env=None, timeout=60,
             check=False, text=True, encoding="utf-8", errors="strict",
             stdout=None, stderr=None, cancel=None):
-        """Run a sequence of literal arguments. Redirect streams to open binary files."""
+        """Run a sequence of literal arguments. TTY mode merges remote streams and normalizes captured CRLF."""
         return _process_run(
             self, _arg_sequence(command), input=input, cwd=cwd, env=env, timeout=timeout,
             check=check, text=text, encoding=encoding, errors=errors,
@@ -58,7 +61,7 @@ class Client:
     def run_shell(self, command, *, input=None, cwd=None, env=None, timeout=60,
                   check=False, text=True, encoding="utf-8", errors="strict",
                   stdout=None, stderr=None, cancel=None):
-        """Execute caller-supplied shell code on the remote host."""
+        """Execute shell code. TTY input waits for echo to be disabled before transmission."""
         return _process_run(
             self, _arg_string(command, "shell command"), input=input, cwd=cwd,
             env=env, timeout=timeout, check=check, text=text, encoding=encoding,
@@ -68,7 +71,7 @@ class Client:
     def run_script(self, path, args=(), *, interpreter=("/bin/sh", "-s", "--"),
                    cwd=None, env=None, timeout=60, check=False, text=True,
                    encoding="utf-8", errors="strict", stdout=None, stderr=None, cancel=None):
-        """Send local script bytes on stdin. Include stdin flags in the interpreter."""
+        """Send local script bytes on stdin. In TTY mode, interpreters waiting for EOF may time out."""
         command = _arg_sequence(interpreter) + _arg_sequence(args, optional=True)
         try:
             with open(_arg_path(path), "rb") as script:

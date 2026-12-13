@@ -1,7 +1,9 @@
 import codecs
 import logging
 import os
+import secrets
 import selectors
+import shlex
 import shutil
 import signal
 import subprocess
@@ -43,19 +45,53 @@ def _process_stop(process):
     process.wait()
 
 
-def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
-    with selectors.DefaultSelector() as selector:
+class _ProcessMarker:
+    """Filter a readiness line even when it spans several pipe reads."""
+
+    def __init__(self, token):
+        self.endings = (token + b"\n", token + b"\r\n")
+        self.partial = b""
+        self.ready = False
+
+    def feed(self, block):
+        data = self.partial + block
+        for line in self.endings:
+            before, found, after = data.partition(line)
+            if found:
+                self.ready = True
+                self.partial = b""
+                return before + after
+        # Keep only bytes that can still be the start of the marker.
+        for size in range(min(len(data), len(self.endings[1]) - 1), 0, -1):
+            if self.endings[1].startswith(data[-size:]):
+                self.partial = data[-size:]
+                return data[:-size]
+        self.partial = b""
+        return data
+
+
+def _process_capture(process, data, buffers, limit, deadline, cancel, helper, marker, output):
+    # poll also supports regular files, pipes and terminals as input sources.
+    with selectors.PollSelector() as selector:
         for name in ("stdout", "stderr"):
             pipe = getattr(process, name)
             if pipe is not None:
                 selector.register(pipe, selectors.EVENT_READ, name)
-        if process.stdin is not None:
-            if data:
-                pending = memoryview(data)
-                os.set_blocking(process.stdin.fileno(), False)
+        file_input = process.stdin is not None and hasattr(data, "fileno")
+        pending = memoryview(data) if isinstance(data, bytes) else None
+
+        def start_input():
+            if file_input:
+                selector.register(data, selectors.EVENT_READ, "source")
+            elif pending:
                 selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
             else:
                 process.stdin.close()
+
+        if process.stdin is not None:
+            os.set_blocking(process.stdin.fileno(), False)
+            if marker is None:
+                start_input()
         if helper is not None:
             selector.register(helper.listener, selectors.EVENT_READ, "askpass")
         while True:
@@ -74,6 +110,14 @@ def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
                 if key.data == "askpass":
                     selector.unregister(pipe)
                     helper.deliver(process.pid)
+                elif key.data == "source":
+                    selector.unregister(pipe)
+                    block = os.read(key.fd, 65536)
+                    if block:
+                        pending = memoryview(block)
+                        selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+                    else:
+                        process.stdin.close()
                 elif key.data == "stdin":
                     try:
                         count = os.write(key.fd, pending[:65536])
@@ -82,18 +126,36 @@ def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
                         pending = None
                     if not pending:
                         selector.unregister(pipe)
-                        pipe.close()
+                        if file_input and pending is not None:
+                            selector.register(data, selectors.EVENT_READ, "source")
+                        else:
+                            pipe.close()
                 else:
                     block = os.read(key.fd, 65536)
-                    if not block:
+                    eof = not block
+                    if eof:
                         selector.unregister(pipe)
                         pipe.close()
+                    if key.data == "stdout" and marker is not None and not marker.ready:
+                        if eof:
+                            block = marker.partial
+                        else:
+                            block = marker.feed(block)
+                            if marker.ready:
+                                start_input()
+                    if not block:
+                        continue
+                    if key.data == "stdout" and output is not None:
+                        output.write(block)
+                        output.flush()
                         continue
                     buffer = buffers[key.data]
                     available = limit - len(buffer)
                     buffer.extend(block[:available])
                     if len(block) > available:
                         raise OutputLimitError(key.data + " exceeded the capture limit")
+        if marker is not None and not marker.ready and process.returncode == 0:
+            raise ProcessError("remote terminal did not confirm echo was disabled")
         if helper is not None:
             helper.verify(process.returncode)
 
@@ -101,7 +163,7 @@ def _process_capture(process, data, buffers, limit, deadline, cancel, helper):
 def _process_run(client, command, *, input=None, cwd=None, env=None,
                  timeout=60, check=False, text=True, encoding="utf-8",
                  errors="strict", stdout=None, stderr=None, cancel=None,
-                 operation="run"):
+                 operation="run", force_no_tty=False):
     started = time.monotonic()
     _arg_timeout(timeout)
     deadline = None if timeout is None else started + timeout
@@ -135,7 +197,15 @@ def _process_run(client, command, *, input=None, cwd=None, env=None,
     executable = shutil.which("ssh")
     if executable is None:
         raise PrerequisiteError("OpenSSH ssh is missing from PATH")
-    argv = _arg_ssh(client, executable, remote)
+    tty = client.request_tty and not force_no_tty
+    marker = None
+    if tty and input is not None:
+        token = "zerossh-ready-" + secrets.token_hex(24)
+        marker = _ProcessMarker(token.encode("ascii"))
+        remote = ("stty -echo -echonl && printf '%s\\n' " + shlex.quote(token)
+                  + " && (\n" + remote + "\n)")
+        source = subprocess.PIPE
+    argv = _arg_ssh(client, executable, remote, force_no_tty=force_no_tty)
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     with ExitStack() as stack:
         child_env, helper = stack.enter_context(_auth_environment(client))
@@ -146,7 +216,7 @@ def _process_run(client, command, *, input=None, cwd=None, env=None,
         try:
             process = subprocess.Popen(
                 argv, env=child_env, stdin=source, shell=False, start_new_session=True,
-                stdout=subprocess.PIPE if stdout is None else stdout,
+                stdout=subprocess.PIPE if stdout is None or marker is not None else stdout,
                 stderr=subprocess.PIPE if stderr is None else stderr,
             )
         except (OSError, ValueError) as exc:
@@ -154,15 +224,19 @@ def _process_run(client, command, *, input=None, cwd=None, env=None,
         stack.enter_context(process)
 
         def snapshot():
+            captured = bytes(buffers["stdout"])
+            if tty:
+                captured = captured.replace(b"\r\n", b"\n")
             return CommandResult(
                 client.host, command, process.returncode,
-                bytes(buffers["stdout"]) if stdout is None else None,
+                captured if stdout is None else None,
                 bytes(buffers["stderr"]) if stderr is None else None,
                 time.monotonic() - started,
             )
 
         try:
-            _process_capture(process, input, buffers, client.output_limit, deadline, cancel, helper)
+            _process_capture(process, input, buffers, client.output_limit, deadline, cancel, helper,
+                             marker, stdout)
         except BaseException as exc:
             if process.returncode is None:
                 _process_stop(process)

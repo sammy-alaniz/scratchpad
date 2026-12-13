@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import pty
 import signal
 import subprocess
 import sys
@@ -87,4 +88,10 @@ if host == "limited":
         print("-", file=events, flush=True)
 if host == "missing":
     sys.exit(42)
+if host == "binary":
+    assert "-T" in sys.argv and "-tt" not in sys.argv
+if host == "tty":
+    assert "-tt" in sys.argv and "-T" not in sys.argv
+    status = pty.spawn(["/bin/sh", "-c", command])
+    sys.exit(os.WEXITSTATUS(status))
 os.execv("/bin/sh", ["sh", "-c", command])

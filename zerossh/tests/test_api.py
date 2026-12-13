@@ -172,6 +172,53 @@ class ApiTests(unittest.TestCase):
         with self.assertRaises(z.ConfigError):
             z.Client("options", accept_new_host_keys="false")
 
+    def test_tty(self):
+        with self.assertRaises(z.ConfigError):
+            z.Client("tty", request_tty=1)
+        client = z.Client("tty", password="test-login-secret", request_tty=True)
+        command = "IFS= read -r answer && test -n \"$answer\" && echo ok && echo diagnostic >&2"
+        for use_file in (False, True):
+            with tempfile.TemporaryFile() as stream:
+                stream.write(b"test-sudo-secret\n")
+                stream.seek(0)
+                source = stream if use_file else b"test-sudo-secret\n"
+                result = client.run_shell(command, input=source, text=False, check=True, timeout=4)
+                self.assertEqual(result.stdout, b"ok\ndiagnostic\n")
+                self.assertEqual(result.stderr, b"")
+        # An unprivileged sudo stand-in checks the line on a real echoing pty.
+        sudo = self.bin / "sudo"
+        sudo.write_text(
+            "#!/bin/sh\n"
+            "test -t 0 || exit 1\n"
+            "IFS= read -r pw || exit 2\n"
+            "test \"$pw\" = sudopw || exit 3\n"
+            "shift 4\n"
+            "test \"$1\" = ls && test \"$2\" = /tmp || exit 4\n"
+            "printf 'sample.tgz\\n'\n"
+        )
+        sudo.chmod(0o700)
+        result = client.run_shell("sudo -k -S -p '' ls /tmp", input="sudopw\n", check=True)
+        self.assertEqual(result.stdout, "sample.tgz\n")
+        self.assertEqual(result.stderr, "")
+        with self.assertRaises(z.OperationTimeout):
+            z.Client("hang", request_tty=True).run(["true"], input=b"secret", timeout=0.3)
+
+    def test_tty_transfers_and_cli(self):
+        client = z.Client("binary", request_tty=True)
+        src = self.root / "input"
+        remote = self.root / "remote"
+        dst = self.root / "download"
+        data = bytes(range(256))
+        src.write_bytes(data)
+        client.put(src, remote)
+        client.get(remote, dst)
+        self.assertEqual(dst.read_bytes(), data)
+        for action in ("put", "get"):
+            self.assertEqual(self.cli(action, "local", "--tty", "a", "b").returncode, 2)
+        result = self.cli("run", "tty", "--tty", "--shell", "--", "read word && echo done",
+                          data=b"secret\n")
+        self.assertEqual(result.stdout.splitlines(), [b"done"], result.stderr)
+
     def test_key_options(self):
         argv = json.loads(z.Client("options").run(["true"]).stdout)
         self.assertIn("BatchMode=yes", argv)

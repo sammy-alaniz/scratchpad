@@ -2,6 +2,7 @@
 import getpass
 import os
 import secrets
+import shutil
 import sys
 import tempfile
 import unittest
@@ -37,6 +38,17 @@ class LiveTests(unittest.TestCase):
         if mode == "password":
             cls.secret = getpass.getpass("Disposable test password: ")
         cls.client = connect(user, cls.secret)
+
+    @unittest.skipUnless(shutil.which("sshd"), "local OpenSSH server unavailable")
+    def test_tty_input(self):
+        client = z.Client("127.0.0.1", username=user, port=port, config_file="/dev/null",
+                          known_hosts_file=root / "host.known", password=self.secret,
+                          identity_file=root / "userkey" if mode == "key" else None,
+                          request_tty=True)
+        result = client.run_shell("test -t 0 && read secret && echo ready >&2",
+                                  input="disposable-input\n", check=True, timeout=5)
+        self.assertEqual(result.stdout, "ready\n")
+        self.assertEqual(result.stderr, "")
 
     def test_commands(self):
         data = b"a\0b\xff\n" * 1000
